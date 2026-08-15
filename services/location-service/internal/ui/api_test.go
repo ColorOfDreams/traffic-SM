@@ -1,0 +1,285 @@
+package ui
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/ColorOfDreams/traffic-system/services/location-service/internal/graphhopper"
+	"github.com/ColorOfDreams/traffic-system/services/location-service/internal/location"
+)
+
+type storeStub struct {
+	arguments []string
+	response  string
+}
+
+type matcherStub struct {
+	trace  location.Trace
+	result graphhopper.PreviewResult
+	err    error
+}
+
+type trafficStoreStub struct {
+	commands  [][]string
+	responses []string
+}
+
+func (store *trafficStoreStub) Do(_ ...string) (string, error) {
+	return "", nil
+}
+
+func (store *trafficStoreStub) DoBatch(commands [][]string) ([]string, error) {
+	store.commands = commands
+	return store.responses, nil
+}
+
+func (matcher *matcherStub) Preview(_ context.Context, trace location.Trace) (graphhopper.PreviewResult, error) {
+	matcher.trace = trace
+	return matcher.result, matcher.err
+}
+
+func TestGraphHopperMapMatchReturnsRawAndMatchedGeometry(t *testing.T) {
+	traversalKey := int64(42)
+	snappedLat := 21.0001
+	snappedLon := 105.8001
+	snapDistance := 2.5
+	matcher := &matcherStub{result: graphhopper.PreviewResult{
+		Geometry: json.RawMessage(`{"type":"LineString","coordinates":[[105.8001,21.0001],[105.8101,21.0101]]}`),
+		Points: []graphhopper.PreviewPoint{
+			{PointIndex: 0, Matched: true, TraversalKey: &traversalKey, SnappedLat: &snappedLat, SnappedLon: &snappedLon, SnapDistanceM: &snapDistance},
+			{PointIndex: 1, Matched: true, TraversalKey: &traversalKey},
+		},
+		DistanceM: 120.5, DurationMS: 9000, OriginalDistanceM: 135.25,
+	}}
+	handler := NewHandler(Config{Matcher: matcher})
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/map-match/graphhopper",
+		strings.NewReader(`{
+			"driver_id":"driver-1",
+			"vehicle_type":"bike",
+			"points":[
+				{"lat":21.0,"lng":105.8,"recorded_at":"2026-08-07T10:00:00Z","speed_mps":4.2},
+				{"lat":21.01,"lng":105.81,"recorded_at":"2026-08-07T10:00:05Z","speed_mps":4.4}
+			]
+		}`),
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+	}
+	if matcher.trace.DriverID != "driver-1" || len(matcher.trace.Points) != 2 ||
+		matcher.trace.Points[0].VehicleType == nil || *matcher.trace.Points[0].VehicleType != "bike" ||
+		matcher.trace.Points[0].Longitude != 105.8 {
+		t.Fatalf("unexpected matcher trace: %+v", matcher.trace)
+	}
+	var result MapMatchResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Raw.Coordinates[0] != (Coordinate{105.8, 21}) || result.Matched == nil ||
+		result.Matched.Coordinates[0] != (Coordinate{105.8001, 21.0001}) {
+		t.Fatalf("unexpected geometries: %+v", result)
+	}
+	if result.Stats.MatchedPointCount != 2 || result.Points[0].Snapped == nil ||
+		result.Points[0].TraversalKey == nil || *result.Points[0].TraversalKey != 42 {
+		t.Fatalf("unexpected match details: %+v", result)
+	}
+}
+
+func TestGraphHopperMapMatchRejectsSinglePoint(t *testing.T) {
+	matcher := &matcherStub{}
+	handler := NewHandler(Config{Matcher: matcher})
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/map-match/graphhopper",
+		strings.NewReader(`{
+			"driver_id":"driver-1",
+			"vehicle_type":"car",
+			"points":[{"lat":21.0,"lng":105.8,"recorded_at":"2026-08-07T10:00:00Z"}]
+		}`),
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest || len(matcher.trace.Points) != 0 {
+		t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func (store *storeStub) Do(arguments ...string) (string, error) {
+	store.arguments = append([]string(nil), arguments...)
+	return store.response, nil
+}
+
+func TestGraphEdgesReadsSelectedCityAndReturnsGeoJSON(t *testing.T) {
+	store := &storeStub{response: `{
+		"ok":true,
+		"fields":["graph_version","traversal_key","road_class"],
+		"objects":[{
+			"id":"vietnam-20260730-motorcycle-v1_e5935570_f",
+			"object":{"type":"LineString","coordinates":[[106.7011,10.7781],[106.7021,10.7791]]},
+			"fields":["vietnam-20260730-motorcycle-v1",11871140,"primary"]
+		}]
+	}`}
+	handler := NewHandler(Config{
+		Store: store,
+		Collections: map[string]string{
+			"hanoi": "hanoi_edges", "hochiminh": "hochiminh_edges",
+		},
+		DefaultCity: "hanoi",
+	})
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/ui/graph-edges?city=hochiminh&bbox=106.68,10.76,106.72,10.80&limit=100",
+		nil,
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+	}
+	wantArguments := []string{
+		"INTERSECTS", "hochiminh_edges", "LIMIT", "100", "BOUNDS", "10.76", "106.68", "10.8", "106.72",
+	}
+	if !reflect.DeepEqual(store.arguments, wantArguments) {
+		t.Fatalf("unexpected Tile38 arguments: %#v", store.arguments)
+	}
+	body := response.Body.String()
+	if !strings.Contains(body, `"type":"FeatureCollection"`) ||
+		!strings.Contains(body, `"id":"vietnam-20260730-motorcycle-v1_e5935570_f"`) {
+		t.Fatalf("unexpected response: %s", body)
+	}
+}
+
+func TestGraphEdgesRejectsInvalidBoundsWithoutQueryingTile38(t *testing.T) {
+	store := &storeStub{}
+	handler := NewHandler(Config{
+		Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi",
+	})
+	request := httptest.NewRequest(http.MethodGet, "/ui/graph-edges?bbox=105.9,21.1,105.8,21.0", nil)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+	}
+	if len(store.arguments) != 0 {
+		t.Fatalf("Tile38 should not be queried for invalid bounds")
+	}
+}
+
+func TestTrafficQueryReturnsOnlyRequestedVehicleFields(t *testing.T) {
+	store := &trafficStoreStub{responses: []string{
+		`{"ok":true,"fields":{"traffic_status":"FREE","car_traffic_status":"CONGESTED","car_raw_traffic_status":"SLOW","car_current_speed":2.5,"car_reference_speed":13.9,"car_ratio":0.18,"car_sample_count":20,"car_driver_count":5,"car_updated_at":1786435200000,"car_status_updated_at":1786435200001,"car_data_sufficient":1,"minimum_driver_count":5,"window_seconds":300,"update_interval_seconds":300,"bike_traffic_status":"FREE"}}`,
+		`{"ok":true,"fields":{"traffic_status":"unknown"}}`,
+	}}
+	handler := NewHandler(Config{
+		Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi",
+		GraphVersion: "graph-v1",
+	})
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/traffic/query",
+		strings.NewReader(`{"city":"hanoi","vehicle_type":"car","traversal_keys":[42,43]}`),
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+	}
+	wantCommands := [][]string{
+		{"GET", "hanoi_edges", "graph-v1_e21_f", "WITHFIELDS"},
+		{"GET", "hanoi_edges", "graph-v1_e21_r", "WITHFIELDS"},
+	}
+	if !reflect.DeepEqual(store.commands, wantCommands) {
+		t.Fatalf("unexpected Tile38 batch: %#v", store.commands)
+	}
+	var result TrafficQueryResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 2 || result.Items[0].VehicleType != "car" || result.Items[0].TrafficStatus != "CONGESTED" ||
+		result.Items[0].DriverCount == nil || *result.Items[0].DriverCount != 5 ||
+		result.Items[0].RawTrafficStatus != "SLOW" || result.Items[0].SampleCount == nil || *result.Items[0].SampleCount != 20 ||
+		result.Items[0].MinimumDriverCount == nil || *result.Items[0].MinimumDriverCount != 5 ||
+		result.Items[0].WindowSeconds == nil || *result.Items[0].WindowSeconds != 300 ||
+		result.Items[0].UpdateIntervalSeconds == nil || *result.Items[0].UpdateIntervalSeconds != 300 ||
+		result.Items[0].DataSufficient == nil || !*result.Items[0].DataSufficient || result.Items[1].TrafficStatus != "FREE" {
+		t.Fatalf("unexpected traffic response: %+v", result)
+	}
+}
+
+func TestTrafficQueryRejectsNegativeTraversalKeyWithoutTile38Call(t *testing.T) {
+	store := &trafficStoreStub{}
+	handler := NewHandler(Config{
+		Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi",
+		GraphVersion: "graph-v1",
+	})
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/traffic/query",
+		strings.NewReader(`{"city":"hanoi","vehicle_type":"bike","traversal_keys":[-1]}`),
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest || len(store.commands) != 0 {
+		t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestTrafficQueryRequiresVehicleType(t *testing.T) {
+	store := &trafficStoreStub{}
+	handler := NewHandler(Config{
+		Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi",
+		GraphVersion: "graph-v1",
+	})
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/traffic/query",
+		strings.NewReader(`{"city":"hanoi","traversal_keys":[42]}`),
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "vehicle_type must be car or bike") || len(store.commands) != 0 {
+		t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestTrafficQueryRejectsIncompleteBatchResponse(t *testing.T) {
+	store := &trafficStoreStub{responses: []string{`{"ok":true,"fields":{"traffic_status":"FREE"}}`}}
+	handler := NewHandler(Config{
+		Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi",
+		GraphVersion: "graph-v1",
+	})
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/traffic/query",
+		strings.NewReader(`{"city":"hanoi","vehicle_type":"bike","traversal_keys":[42,43]}`),
+	)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), "1 responses for 2 traversal keys") {
+		t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
+	}
+}

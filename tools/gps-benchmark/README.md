@@ -1,56 +1,76 @@
-# GPS map-matching benchmark
+# GPS pipeline benchmark
 
-Build the benchmark image from the repository root:
+Tài liệu benchmark hiện tại dùng `simulator-service` stateful. Generator legacy đọc `fake_gps.csv` vẫn còn để tương thích, nhưng không phải đường chạy mặc định của `/performance`.
 
-```powershell
-docker build -f tools/gps-benchmark/Dockerfile -t traffic-gps-benchmark:dev .
-```
-
-Preview five JSON targets:
+## Khởi động môi trường cách ly
 
 ```powershell
-docker run --rm `
-  -v "${PWD}/data/gps-fake:/data:ro" `
-  --entrypoint gps-vegeta-targets `
-  traffic-gps-benchmark:dev `
-  --input /data/fake_gps.csv `
-  --max-drivers 5 `
-  --events-per-driver 1
+docker compose -f docker-compose.yml -f docker-compose.perf.yml --profile perf up -d --build
 ```
 
-Run a 60-second attack. `--cycles=0` keeps producing unique event IDs and
-monotonically increasing timestamps if Vegeta consumes the whole CSV:
+Override performance chuyển location-service sang collection test, không có hậu tố `_prod`.
+
+Các màn hình:
+
+- Simulator API: `http://localhost:8090`.
+- cAdvisor: `http://localhost:8081`.
+- Kafka UI: `http://localhost:8082`.
+- GraphHopper replicas: `http://localhost:8989`, `http://localhost:8990`.
+- UI performance: `http://localhost:5173/performance` khi Vite đang chạy.
+
+## Full pipeline
 
 ```powershell
-New-Item -ItemType Directory -Force data/benchmark-results
+$body = @{
+  city                = "hanoi"
+  driver_count        = 10000
+  duration_seconds    = 900
+  requests_per_minute = 60
+  bike_percent        = 50
+  scenario            = "normal"
+  seed                = 42
+} | ConvertTo-Json
 
-docker run --rm `
-  --network traffic-system_traffic-network `
-  -v "${PWD}/data/gps-fake:/data:ro" `
-  -v "${PWD}/data/benchmark-results:/results" `
-  -e RATE=1000/s `
-  -e DURATION=60s `
-  -e RUN_ID=mapmatch-1000 `
-  -e TIME_SHIFT=24h `
-  -e RESULT_FILE=/results/mapmatch-1000.bin `
-  --entrypoint run-gps-benchmark `
-  traffic-gps-benchmark:dev
+Invoke-RestMethod -Method Post -Uri http://localhost:8090/runs `
+  -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 8
 ```
 
-Use a larger `TIME_SHIFT` for every consecutive run so timestamps never move
-backwards relative to the trace-builder state.
-
-For rates that exceed one generator's capacity, run multiple containers with
-the same `SHARD_COUNT` and a unique `SHARD_INDEX` from zero to
-`SHARD_COUNT - 1`. Drivers are disjoint between shards, so Kafka ordering per
-driver is preserved. Split the desired total rate between the containers.
-
-Print a report:
+Theo dõi:
 
 ```powershell
-docker run --rm `
-  -v "${PWD}/data/benchmark-results:/results:ro" `
-  --entrypoint vegeta `
-  traffic-gps-benchmark:dev `
-  report /results/mapmatch-1000.bin
+Invoke-RestMethod http://localhost:8090/runs/current | ConvertTo-Json -Depth 8
+Invoke-RestMethod http://localhost:8080/metrics/performance | ConvertTo-Json -Depth 8
 ```
+
+Run này phát 10.000 GPS point/s trong 15 phút vào toàn pipeline. Nó đo ingress và map matching trước khi đo congestion; nếu `gps.raw` có lag thì congestion không thực sự nhận đủ 10.000 matched point/s.
+
+## Thu thập tài nguyên
+
+Chạy collector trước run:
+
+```powershell
+.\tools\gps-benchmark\collect-cadvisor.ps1 `
+  -OutputPath data\benchmark-results\gps-10000-full-pipeline-cadvisor.jsonl `
+  -IntervalSeconds 5 `
+  -DurationSeconds 360
+```
+
+Script replay/Vegeta cũ không còn là benchmark capacity chuẩn. `/performance` và `POST :8090/runs` dùng route GraphHopper + simulation stateful.
+
+## Direct congestion
+
+Để giả định upstream cấp đủ `10.000 MatchedObservation/s`, dùng `services/location-service/cmd/congestion-load`. Công cụ tạo 50.000 identity, mỗi tài xế gửi một lần trong 5 giây; car và bike tách riêng 25.000 identity mỗi loại. Nó phát 6.000.000 message trong 10 phút vào topic riêng và dùng 5.000 traversal thật từ collection test.
+
+Không chạy bài này khi full pipeline còn phát hoặc drain backlog. Lệnh đầy đủ, hợp đồng schema và tiêu chí pass nằm tại [docs/performance.md](../../docs/performance.md).
+
+## Tiêu chí đánh giá
+
+- API `/locations` chủ yếu trả `202`; latency không tăng dần theo thời gian.
+- Kafka lag của `location-map-matching-raw-v2` và `location-congestion-matched-v2` không tăng vô hạn.
+- Cả hai GraphHopper có tải và không phát sinh timeout liên tục.
+- `received = published`, `rejected = 0` với dữ liệu simulator hợp lệ.
+- Congestion `records_committed` theo kịp observation consumed sau khi flush.
+- Tile38 không tăng `failed`/`missing_edges` bất thường.
+- UI giữ FPS/heap/Traffic API latency trong ngưỡng sản phẩm chấp nhận.
+
+Kết luận riêng từng ranh giới: full pipeline phải kiểm tra lag của cả `gps.raw` và `gps.matched`; direct congestion chỉ kết luận khi producer giữ đủ 10.000 matched point/s, consumer hết lag, flush/Tile38 không lỗi và RAM ổn định qua cửa sổ 5 phút.

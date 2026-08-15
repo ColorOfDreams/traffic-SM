@@ -1,5 +1,22 @@
 name: traffic-system
 
+x-graphhopper: &graphhopper
+  build:
+    context: ./services/graphhopper
+    dockerfile: Dockerfile
+  image: traffic-graphhopper:dev
+  environment:
+    JAVA_TOOL_OPTIONS: "-Xms1g -Xmx5g"
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp
+  networks:
+    - traffic-network
+  restart: unless-stopped
+
 services:
   kafka:
     image: apache/kafka:4.3.1
@@ -45,9 +62,9 @@ services:
       - -c
       - |
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.raw --partitions 8 --replication-factor 1 &&
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.traces --partitions 8 --replication-factor 1 &&
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.matched --partitions 8 --replication-factor 1 &&
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.dead-letter --partitions 8 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.raw.v2 --partitions 8 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.matched.v2 --partitions 8 --replication-factor 1
     depends_on:
       kafka:
         condition: service_healthy
@@ -68,28 +85,51 @@ services:
       - traffic-network
     restart: unless-stopped
 
-  graphhopper:
-    build:
-      context: ./services/graphhopper
-      dockerfile: Dockerfile
-    image: traffic-graphhopper:dev
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    profiles: ["perf"]
     ports:
-      - "8989:8989"
-    environment:
-      JAVA_TOOL_OPTIONS: "-Xms1g -Xmx5g"
+      - "8081:8080"
+    privileged: true
     volumes:
-      - ./data/osm:/data/osm:ro
-      - ./services/graphhopper/config/config.yml:/app/config/config.yml:ro
-      - graphhopper-cache-vietnam-20260730-motorcycle-v1:/data/graph-cache
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    restart: unless-stopped
+
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:v1.5.0
+    profiles: ["perf"]
+    ports:
+      - "8082:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: traffic
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
     networks:
       - traffic-network
     restart: unless-stopped
+
+  graphhopper-1:
+    <<: *graphhopper
+    ports:
+      - "8989:8989"
+    volumes:
+      - ./data/osm:/data/osm:ro
+      - ./services/graphhopper/config/config.yml:/app/config/config.yml:ro
+      - graphhopper-cache-vietnam-20260730-motorcycle-v1-replica-1-traffic:/data/graph-cache
+
+  graphhopper-2:
+    <<: *graphhopper
+    ports:
+      - "8990:8989"
+    volumes:
+      - ./data/osm:/data/osm:ro
+      - ./services/graphhopper/config/config.yml:/app/config/config.yml:ro
+      - graphhopper-cache-vietnam-20260730-motorcycle-v1-replica-2:/data/graph-cache
 
   location-service:
     build:
@@ -101,43 +141,88 @@ services:
     environment:
       PORT: "8080"
       TILE38_ADDRESS: "tile38:9851"
-      GRAPHHOPPER_URL: "http://graphhopper:8989"
+      GRAPHHOPPER_URLS: "http://graphhopper-1:8989,http://graphhopper-2:8989"
       GRAPHHOPPER_CAR_PROFILE: "car"
       GRAPHHOPPER_MOTORCYCLE_PROFILE: "motorcycle"
       GRAPH_VERSION: "vietnam-20260730-motorcycle-v1"
       GRAPHHOPPER_TIMEOUT: "5s"
+      MATCH_RETRY_INITIAL_BACKOFF: "100ms"
+      MATCH_RETRY_MAX_BACKOFF: "2s"
       GRAPHHOPPER_GPS_ACCURACY: "10"
-      GRAPHHOPPER_WORKERS: "4"
+      MATCHER_KIND: "${MATCHER_KIND:-graphhopper}"
       KAFKA_BROKERS: "kafka:29092"
-      KAFKA_RAW_TOPIC: "gps.raw"
-      KAFKA_TRACE_TOPIC: "gps.traces"
-      KAFKA_MATCHED_TOPIC: "gps.matched"
-      KAFKA_DEAD_LETTER_TOPIC: "gps.dead-letter"
-      KAFKA_TRACE_BUILDER_GROUP: "location-trace-builder-v1"
-      KAFKA_MATCHER_GROUP: "location-map-matching-v2"
-      KAFKA_COMMIT_INTERVAL: "1s"
-      TRACE_POINTS: "5"
-      TRACE_OVERLAP_POINTS: "2"
-      TRACE_MAX_POINT_GAP: "20s"
-      TRACE_MIN_DISPLACEMENT_METERS: "10"
-      TRACE_MAX_IMPLIED_SPEED_MPS: "70"
+      KAFKA_RAW_TOPIC: "gps.raw.v2"
+      KAFKA_MATCHED_TOPIC: "gps.matched.v2"
+      KAFKA_MATCHER_GROUP: "location-map-matching-raw-v2"
+      MATCH_COUNT: "8"
+      MATCH_POLL_SIZE: "100"
+      KAFKA_CONGESTION_GROUP: "location-congestion-matched-v2"
+      CONGESTION_COUNT: "4"
+      CONGESTION_POLL_SIZE: "1000"
+      CONGESTION_WINDOW: "${CONGESTION_WINDOW:-5m}"
+      CONGESTION_UPDATE_INTERVAL: "${CONGESTION_UPDATE_INTERVAL:-5m}"
       DRIVER_INACTIVITY_TIMEOUT: "2m"
-      DRIVER_MAX_BUFFERED_POINTS: "20"
-      MATCH_MAX_ATTEMPTS: "3"
-      MATCH_QUEUE_SIZE: "64"
-      GPS_EDGE_COLLECTIONS: "hanoi_graph_edges_vietnam_20260730_motorcycle_v1,hochiminh_graph_edges_vietnam_20260730_motorcycle_v1"
+      TRACE_FLUSH_INTERVAL: "30s"
+      TRACE_LOOKAHEAD_COUNT: "2"
+      TRACE_MAX_POINT_GAP: "20s"
+      GPS_EDGE_COLLECTIONS: "hanoi_graph_edges_vietnam_20260730_motorcycle_v1_prod,hochiminh_graph_edges_vietnam_20260730_motorcycle_v1_prod"
+      TRAFFIC_API_DEFAULT_CITY: "hanoi"
+      TRAFFIC_API_HANOI_COLLECTION: "hanoi_graph_edges_vietnam_20260730_motorcycle_v1_prod"
+      TRAFFIC_API_HOCHIMINH_COLLECTION: "hochiminh_graph_edges_vietnam_20260730_motorcycle_v1_prod"
+      FAKE_GPS_PATH: "/data/gps-fake/fake_gps.csv"
+    volumes:
+      - ./data/gps-fake:/data/gps-fake:ro
     depends_on:
       kafka-init:
         condition: service_completed_successfully
       tile38:
         condition: service_healthy
-      graphhopper:
+      graphhopper-1:
+        condition: service_healthy
+      graphhopper-2:
         condition: service_healthy
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     read_only: true
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  simulator-service:
+    build:
+      context: ./services/simulator-service
+      dockerfile: Dockerfile
+    image: traffic-simulator-service:dev
+    ports:
+      - "8090:8090"
+    environment:
+      PORT: "8090"
+      TARGET_URL: "http://location-service:8080/locations"
+      RESULT_DIR: "/tmp/results"
+      GRAPHHOPPER_URLS: "http://graphhopper-1:8989,http://graphhopper-2:8989"
+      GRAPHHOPPER_TIMEOUT: "15s"
+      ROUTES_PER_VEHICLE: "12"
+      REPLAY_GPS_PATHS: "/data/gps-fake/fake_gps.csv,/data/gps-fake/fake_gps_part_2.csv"
+    volumes:
+      - ./data/gps-fake:/data/gps-fake:ro
+    depends_on:
+      location-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--output-document=/dev/null", "http://127.0.0.1:8090/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     networks:
       - traffic-network
     restart: unless-stopped
@@ -152,3 +237,5 @@ volumes:
   graphhopper-cache:
   graphhopper-cache-vietnam-20260722:
   graphhopper-cache-vietnam-20260730-motorcycle-v1:
+  graphhopper-cache-vietnam-20260730-motorcycle-v1-replica-1-traffic:
+  graphhopper-cache-vietnam-20260730-motorcycle-v1-replica-2:

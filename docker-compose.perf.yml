@@ -1,0 +1,7 @@
+services:
+  location-service:
+    environment:
+      ENABLE_DEMO_CONTROLS: "true"
+      GPS_EDGE_COLLECTIONS: "hanoi_graph_edges_vietnam_20260730_motorcycle_v1,hochiminh_graph_edges_vietnam_20260730_motorcycle_v1"
+      TRAFFIC_API_HANOI_COLLECTION: "hanoi_graph_edges_vietnam_20260730_motorcycle_v1"
+      TRAFFIC_API_HOCHIMINH_COLLECTION: "hochiminh_graph_edges_vietnam_20260730_motorcycle_v1"

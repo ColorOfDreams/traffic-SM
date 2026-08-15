@@ -24,6 +24,15 @@ RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked \
     -o /out/location-service \
     .
 
+RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked \
+    --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
+    CGO_ENABLED=0 GOOS=linux go build \
+    -buildvcs=false \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/congestion-load \
+    ./cmd/congestion-load
+
 # Runtime binary Linux hoàn toàn static với Alpine Linux và CA certificates
 FROM alpine:3.23 AS runtime
 
@@ -39,6 +48,10 @@ WORKDIR /app
 COPY --from=builder --chown=app:app \
     /out/location-service \
     /app/location-service
+
+COPY --from=builder --chown=app:app \
+    /out/congestion-load \
+    /app/congestion-load
 
 # Chuyển sang user không có quyền root để chạy ứng dụng
 USER app
