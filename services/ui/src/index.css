@@ -1,4 +1,21 @@
 @import "tailwindcss";
+@source "./components/manager-page.tsx";
+
+@font-face {
+  font-family: "Geist";
+  src: url("../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
 
 @theme inline {
   --color-background: var(--background);
@@ -24,20 +41,20 @@
 }
 
 :root {
-  --background: oklch(0.12 0.01 260);
-  --foreground: oklch(0.96 0.01 260);
-  --card: oklch(0.17 0.012 260);
-  --card-foreground: oklch(0.96 0.01 260);
-  --primary: oklch(0.74 0.17 166);
-  --primary-foreground: oklch(0.13 0.02 166);
-  --secondary: oklch(0.23 0.012 260);
-  --secondary-foreground: oklch(0.92 0.01 260);
-  --muted: oklch(0.23 0.012 260);
-  --muted-foreground: oklch(0.67 0.015 260);
-  --accent: oklch(0.26 0.018 260);
-  --accent-foreground: oklch(0.96 0.01 260);
-  --border: oklch(0.3 0.014 260 / 70%);
-  --ring: oklch(0.74 0.17 166);
+  --background: oklch(0.105 0.012 250);
+  --foreground: oklch(0.965 0.006 220);
+  --card: oklch(0.145 0.014 250);
+  --card-foreground: oklch(0.965 0.006 220);
+  --primary: oklch(0.78 0.18 157);
+  --primary-foreground: oklch(0.12 0.025 157);
+  --secondary: oklch(0.205 0.014 250);
+  --secondary-foreground: oklch(0.93 0.008 220);
+  --muted: oklch(0.195 0.013 250);
+  --muted-foreground: oklch(0.68 0.018 235);
+  --accent: oklch(0.225 0.02 245);
+  --accent-foreground: oklch(0.97 0.006 220);
+  --border: oklch(0.285 0.018 245 / 68%);
+  --ring: oklch(0.78 0.18 157);
   --radius: 0.625rem;
 }
 
@@ -58,6 +75,35 @@ body {
   color: var(--foreground);
   font-family: "Geist", "Inter", ui-sans-serif, system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+.traffic-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--border) 28%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--border) 28%, transparent) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center top;
+}
+
+.traffic-grid::before {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  content: "";
+  background:
+    radial-gradient(circle at 74% 0%, color-mix(in oklab, var(--primary) 11%, transparent), transparent 32rem),
+    linear-gradient(to bottom, transparent, var(--background) 72%);
+}
+
+.signal-pulse {
+  box-shadow: 0 0 0 0 color-mix(in oklab, var(--primary) 45%, transparent);
+  animation: signal-pulse 2.4s ease-out infinite;
+}
+
+@keyframes signal-pulse {
+  70%, 100% {
+    box-shadow: 0 0 0 7px transparent;
+  }
 }
 
 button,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"time"
 
@@ -35,6 +36,8 @@ type MatchConfig struct {
 	Brokers             []string // Địa chỉ kafka
 	RawTopic            string   // topic Match đọc
 	MatchedTopic        string
+	GateStateTopic      string
+	GateStore           *TripGateStore
 	ConsumerGroup       string
 	InactivityTimeout   time.Duration // Thời gian xóa buffer tài xế khỏi ram
 	TraceFlushInterval  time.Duration
@@ -66,10 +69,29 @@ type driverTrace struct {
 	lastSeen             time.Time
 }
 
+type rawSource struct {
+	topic     string
+	partition int32
+	offset    int64
+}
+
+type matchTopicPartition struct {
+	topic     string
+	partition int32
+}
+
+type matchPendingPartition struct {
+	firstOffset int64
+	latest      *kgo.Record
+	blocked     map[int64]struct{}
+}
+
 type Match struct {
 	client              matchKafkaClient // đọc dữ liệu từ gps raw ghi vào gps.matched
 	matcher             Matcher
 	matchedTopic        string
+	gateStateTopic      string
+	gateStore           *TripGateStore
 	inactivityTimeout   time.Duration
 	traceFlushInterval  time.Duration
 	traceLookaheadCount int
@@ -83,6 +105,7 @@ type Match struct {
 	carryForwardRadiusM float64
 	metrics             *PerformanceMetrics
 	resultSink          MatchResultSink
+	pendingRaw          map[matchTopicPartition]*matchPendingPartition
 }
 
 // Khởi tạo match
@@ -114,6 +137,8 @@ func NewMatch(config MatchConfig, matcher Matcher, metrics *PerformanceMetrics, 
 		client:              client,
 		matcher:             matcher,
 		matchedTopic:        config.MatchedTopic,
+		gateStateTopic:      config.GateStateTopic,
+		gateStore:           config.GateStore,
 		inactivityTimeout:   config.InactivityTimeout,
 		traceFlushInterval:  config.TraceFlushInterval,
 		traceLookaheadCount: config.TraceLookaheadCount,
@@ -125,6 +150,7 @@ func NewMatch(config MatchConfig, matcher Matcher, metrics *PerformanceMetrics, 
 		driverAnchors:       make(map[string]driverAnchor),
 		carryForwardRadiusM: config.CarryForwardRadiusM,
 		metrics:             metrics,
+		pendingRaw:          make(map[matchTopicPartition]*matchPendingPartition),
 	}
 	if len(resultSinks) > 0 {
 		match.resultSink = resultSinks[0]
@@ -159,15 +185,9 @@ func (match *Match) Run(ctx context.Context) error {
 				return err
 			}
 		}
-		// Commit
-		if len(records) > 0 {
-			if err := match.client.CommitRecords(ctx, records...); err != nil {
-				match.client.AllowRebalance()
-				return err
-			}
-			if match.metrics != nil {
-				match.metrics.matchRawCommitted.Add(uint64(len(records)))
-			}
+		if err := match.commitResolvedRecords(ctx); err != nil {
+			match.client.AllowRebalance()
+			return err
 		}
 		// Xóa buffer cũ
 		match.client.AllowRebalance()
@@ -179,11 +199,123 @@ func (match *Match) Run(ctx context.Context) error {
 			match.removeInactiveDrivers(now)
 			nextCleanup = now.Add(match.inactivityTimeout)
 		}
+		if err := match.commitResolvedRecords(ctx); err != nil {
+			return err
+		}
 	}
 }
 
 func (match *Match) Close() {
 	match.client.Close()
+}
+
+type matchCommitPlan struct {
+	key        matchTopicPartition
+	safeOffset int64
+	record     *kgo.Record
+	count      int64
+}
+
+func (match *Match) trackRawRecord(record *kgo.Record) {
+	if record == nil || record.Topic == "" {
+		return
+	}
+	if match.pendingRaw == nil {
+		match.pendingRaw = make(map[matchTopicPartition]*matchPendingPartition)
+	}
+	key := matchTopicPartition{topic: record.Topic, partition: record.Partition}
+	pending := match.pendingRaw[key]
+	if pending == nil {
+		pending = &matchPendingPartition{
+			firstOffset: record.Offset,
+			blocked:     make(map[int64]struct{}),
+		}
+		match.pendingRaw[key] = pending
+	}
+	if record.Offset < pending.firstOffset {
+		pending.firstOffset = record.Offset
+	}
+	if pending.latest == nil || record.Offset > pending.latest.Offset {
+		pending.latest = record
+	}
+	pending.blocked[record.Offset] = struct{}{}
+}
+
+func (match *Match) resolveEvent(event CanonicalEvent) {
+	source := event.source
+	if source.topic == "" || match.pendingRaw == nil {
+		return
+	}
+	key := matchTopicPartition{topic: source.topic, partition: source.partition}
+	if pending := match.pendingRaw[key]; pending != nil {
+		delete(pending.blocked, source.offset)
+	}
+}
+
+func (match *Match) resolveEvents(events []CanonicalEvent) {
+	for _, event := range events {
+		match.resolveEvent(event)
+	}
+}
+
+func (match *Match) commitResolvedRecords(ctx context.Context) error {
+	if match.client == nil || len(match.pendingRaw) == 0 {
+		return nil
+	}
+	plans := make([]matchCommitPlan, 0, len(match.pendingRaw))
+	for key, pending := range match.pendingRaw {
+		if pending == nil || pending.latest == nil {
+			continue
+		}
+		safeOffset := pending.latest.Offset
+		for blockedOffset := range pending.blocked {
+			if blockedOffset <= safeOffset {
+				safeOffset = blockedOffset - 1
+			}
+		}
+		if safeOffset < pending.firstOffset {
+			continue
+		}
+		record := *pending.latest
+		record.Offset = safeOffset
+		plans = append(plans, matchCommitPlan{
+			key: key, safeOffset: safeOffset, record: &record,
+			count: safeOffset - pending.firstOffset + 1,
+		})
+	}
+	if len(plans) == 0 {
+		return nil
+	}
+	sort.Slice(plans, func(i, j int) bool {
+		if plans[i].key.topic != plans[j].key.topic {
+			return plans[i].key.topic < plans[j].key.topic
+		}
+		return plans[i].key.partition < plans[j].key.partition
+	})
+	records := make([]*kgo.Record, 0, len(plans))
+	for _, plan := range plans {
+		records = append(records, plan.record)
+	}
+	if err := match.client.CommitRecords(ctx, records...); err != nil {
+		return fmt.Errorf("commit safe matcher offsets: %w", err)
+	}
+	committed := int64(0)
+	for _, plan := range plans {
+		pending := match.pendingRaw[plan.key]
+		if pending == nil {
+			continue
+		}
+		committed += plan.count
+		if plan.safeOffset >= pending.latest.Offset {
+			delete(match.pendingRaw, plan.key)
+			continue
+		}
+		pending.firstOffset = plan.safeOffset + 1
+	}
+	if match.metrics != nil {
+		match.metrics.matchRawCommitted.Add(uint64(committed))
+	}
+	return nil
 }
 
 func (match *Match) processRecord(ctx context.Context, record *kgo.Record) error {
@@ -198,6 +330,45 @@ func (match *Match) processRecord(ctx context.Context, record *kgo.Record) error
 		}
 		return fmt.Errorf("decode CanonicalEvent: %w", err)
 	}
+	match.trackRawRecord(record)
+	event.source = rawSource{topic: record.Topic, partition: record.Partition, offset: record.Offset}
+	if match.gateStore != nil {
+		match.gateStore.PrepareReplay(event.DriverID, record)
+		action := match.gateStore.Handle(event, record)
+		if action.TouchTrace {
+			match.touchDriverTrace(event.DriverID, time.Now())
+		}
+		if action.CloseTrace {
+			if err := match.closeTripTrace(ctx, event.DriverID); err != nil {
+				return err
+			}
+		}
+		for _, gatedEvent := range action.Events {
+			if err := match.processTraceEvent(ctx, gatedEvent); err != nil {
+				return err
+			}
+		}
+		match.resolveEvents(action.Resolved)
+		if action.StateChanged != nil {
+			if err := match.persistTripGateState(ctx, *action.StateChanged); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return match.processTraceEvent(ctx, event)
+}
+
+func (match *Match) touchDriverTrace(driverID string, now time.Time) {
+	current, ok := match.tracesByDriver[driverID]
+	if !ok {
+		return
+	}
+	current.lastSeen = now
+	match.tracesByDriver[driverID] = current
+}
+
+func (match *Match) processTraceEvent(ctx context.Context, event CanonicalEvent) error {
 	if err := match.flushTraceBeforeGap(ctx, event); err != nil {
 		return err
 	}
@@ -207,6 +378,29 @@ func (match *Match) processRecord(ctx context.Context, record *kgo.Record) error
 		return nil
 	}
 	return match.flushTraceAtInterval(ctx, event.DriverID, event.RecordedAt)
+}
+
+func (match *Match) closeTripTrace(ctx context.Context, driverID string) error {
+	if err := match.flushTerminalDriver(ctx, driverID); err != nil {
+		return fmt.Errorf("flush trace at trip boundary for driver %s: %w", driverID, err)
+	}
+	delete(match.tracesByDriver, driverID)
+	delete(match.driverAnchors, driverID)
+	return nil
+}
+
+func (match *Match) persistTripGateState(ctx context.Context, state DriverTripGateState) error {
+	if match.client == nil || match.gateStateTopic == "" {
+		return nil
+	}
+	record, err := tripGateStateRecord(match.gateStateTopic, state)
+	if err != nil {
+		return fmt.Errorf("encode trip gate state: %w", err)
+	}
+	if err := match.client.ProduceSync(ctx, record).FirstErr(); err != nil {
+		return fmt.Errorf("publish trip gate state: %w", err)
+	}
+	return nil
 }
 
 func (match *Match) nextPollDeadline(fallback time.Time) time.Time {
@@ -268,6 +462,7 @@ func (match *Match) addIntervalPoint(event CanonicalEvent, now time.Time) bool {
 			if match.metrics != nil {
 				match.metrics.matchIgnoredNonIncreasing.Add(1)
 			}
+			match.resolveEvent(event)
 			return false
 		}
 	}
@@ -353,6 +548,7 @@ func (match *Match) flushTerminalDriver(ctx context.Context, driverID string) er
 				match.resultSink.Dropped(driverID, newPointCount, "insufficient_terminal_trace_points")
 			}
 		}
+		match.resolveEvents(current.points)
 	}
 	match.releaseBufferedDriver(driverID, current)
 	return nil
@@ -369,6 +565,7 @@ func (match *Match) matchAndPublish(ctx context.Context, trace Trace, publishPoi
 	if err := match.publishMatchedObservations(ctx, published); err != nil {
 		return nil, err
 	}
+	match.resolveEvents(trace.Points[:min(publishPointCount, len(trace.Points))])
 	if match.resultSink != nil {
 		match.resultSink.Matched(trace, published, time.Since(startedAt))
 	}
@@ -587,6 +784,7 @@ func (match *Match) removeInactiveDrivers(now time.Time) {
 	}
 	for driverID, trace := range match.tracesByDriver {
 		if now.Sub(trace.lastSeen) >= match.inactivityTimeout {
+			match.resolveEvents(trace.points)
 			delete(match.tracesByDriver, driverID)
 			delete(match.driverAnchors, driverID)
 			if match.metrics != nil {

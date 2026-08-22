@@ -1,246 +1,121 @@
-# Performance, bottleneck và tối ưu congestion
+# Performance và tối ưu congestion
 
-Ngày đo và cập nhật: **14/08/2026**. Đây là báo cáo kỹ thuật hiện hành cho capacity của kiến trúc congestion rolling lookback 5 phút.
+Ngày cập nhật: 17/08/2026.
 
-## 1. Kết luận điều hành
+## 1. Kết luận hiện tại
 
-- Full pipeline chưa giữ được `10.000 GPS point/s`: backlog tăng trước `gps.matched`, bottleneck quan sát được nằm ở map matching/GraphHopper.
-- Khi bỏ qua upstream và cấp trực tiếp `10.000 MatchedObservation/s`, congestion consume/use đủ 6 triệu observation trong 10 phút, không lỗi flush hoặc Tile38.
-- Bản congestion ban đầu đạt throughput nhưng peak working set `3.783,29 MiB`; nguyên nhân chính là lưu mỗi timestamp hai lần và dùng map lồng theo từng tài xế.
-- Sau tối ưu representation, peak working set còn `1.411,38 MiB`, giảm `62,69%`; CPU và flush latency cũng giảm, output không đổi.
-- Chưa được suy ra capacity `35.000 matched point/s`, chưa có soak 30–60 phút và chưa có replay production để đo coverage/accuracy.
+- Congestion worker hiện dùng aggregate O(1) theo observation: `weighted_ratio_sum`, `total_weight`, exact/HLL driver counter và Bloom dedup trong một event-time accumulator.
+- RAM không còn tăng theo toàn bộ speed sample hay map lồng theo từng driver; state tỷ lệ với segment active × vehicle type × tối đa hai window trong grace.
+- Cửa sổ và nhịp publish mặc định đều là 5 phút.
+- Chưa có benchmark live của implementation aggregate hiện tại, nên chưa chốt capacity 10k hoặc 35k matched observation/s.
+- Full pipeline từng có bottleneck ở map matching/GraphHopper trước khi congestion nhận đủ tải.
 
-Hai ranh giới đo phải được hiểu độc lập:
+## 2. Hai ranh giới benchmark phải tách riêng
 
 ```text
 Full pipeline:
-HTTP → gps.raw.v2 → GraphHopper/map matching → gps.matched.v2 → congestion → Tile38
+HTTP → gps.raw.v2 → TripGate → GraphHopper/map matching
+     → gps.matched.v2 → congestion → Tile38
 
 Direct congestion:
-synthetic valid MatchedObservation → topic/group riêng → congestion → Tile38 test
+synthetic valid MatchedObservation → topic/group riêng
+     → congestion → Tile38 test
 ```
 
-Direct pass không chứng minh HTTP/map matching pass. Full-pipeline fail không có nghĩa congestion fail nếu congestion chưa từng nhận đủ target input.
+Direct congestion pass không chứng minh ingestion/map matching pass. Full pipeline fail cũng không chứng minh congestion fail nếu matched input chưa đạt target.
 
-## 2. Full pipeline — phát 10.000 GPS point/s
-
-Run:
+## 3. Representation runtime
 
 ```text
-run_id              = gps-10000-20260814-082121.856447130
-driver_count        = 10.000
-duration target     = 900s
-requests_per_minute = 60
-bike_percent        = 50
-expected_points     = 9.000.000
+(graph_version, traversal_key, vehicle_type, window_id)
+└── một accumulator
+    ├── weighted_ratio_sum + total_weight + sample_count
+    ├── exact drivers đến 20 hoặc HLL[256]
+    ├── Bloom filter 8192 bit / 4 hash
+    └── first source offset + event-time window boundary
 ```
 
-Snapshot đầu:
+Mỗi observation hợp lệ thực hiện:
 
-| Stage | Counter |
-|---|---:|
-| GPS published | 1.430.000 |
-| Raw consumed | 607.333 |
-| Match observations | 556.123 |
-| Congestion consumed | 547.037 |
+1. tìm reference speed và tính ratio;
+2. kiểm tra Bloom cho `(driver_id, recorded_at)`;
+3. cộng `ratio × time_weight` và `time_weight` vào accumulator;
+4. cập nhật exact/HLL driver counter;
+5. tăng sample count.
 
-Backlog proxy trước matching:
+Khi hết grace 90 giây, flush đọc trực tiếp accumulator đã hoàn chỉnh, tính weighted average và `score=1-ratio`. Sau Tile38 thành công, accumulator final bị xóa và Kafka commit tiến tới safe frontier.
 
-```text
-1.430.000 - 607.333 = 822.667 event
-```
+Trade-off:
 
-Khoảng cách match → congestion chỉ `9.086` observation. Snapshot tiếp theo cho thấy backlog raw tăng lên `954.497`, trong khi khoảng cách match → congestion là `10.152`. Vì vậy bottleneck quan sát được là map matching/GraphHopper, không phải congestion.
+- driver count trên 20 là ước lượng HLL;
+- Bloom có false-positive nhỏ;
+- trong grace có thể tồn tại hai accumulator cho một segment/type;
+- nhiều observation của cùng driver vẫn có nhiều phiếu trong average.
 
-Tick congestion đầu tiên trong full pipeline vẫn thành công:
+## 4. Kết quả lịch sử — không phải benchmark code hiện tại
 
-| Metric | Giá trị |
-|---|---:|
-| Flush | 4 worker boundary |
-| Flush failed | 0 |
-| Bucket flushed | 2.191 |
-| Records committed | 933.022 |
-| Tile38 update/missing/failed | 2.191 / 0 / 0 |
-| Flush avg/max | 7.025 / 7.267 ms |
+Benchmark cũ dùng 50.000 driver, 5.000 traversal, 10.000 matched observation/s trong 600 giây, tổng 6 triệu message. Full direct run consume/use đủ 6 triệu, không lỗi Tile38. Sau tối ưu representation compact slice/median, peak working set giảm từ khoảng `3.783 MiB` xuống `1.411 MiB` (`-62,69%`).
 
-Kết luận: run này hữu ích để tìm bottleneck toàn pipeline, nhưng không phải phép đo capacity 10k/s của congestion vì upstream không cấp đủ matched observation.
+Các con số trên thuộc thuật toán đã bị thay thế: sorted speed slice và median theo driver. Chúng chỉ chứng minh harness và workload lịch sử, không được dùng làm capacity guarantee cho accumulator/HLL/Bloom hiện tại.
 
-## 3. Direct baseline — 50.000 tài xế, 10.000 matched/s
+Full-pipeline run ở 10.000 GPS/s từng cho thấy backlog lớn trước `gps.matched.v2`, trong khi khoảng cách matched → congestion nhỏ hơn nhiều. Bằng chứng đó xác định GraphHopper/map matching là bottleneck quan sát được của run cũ, không phải SLA vĩnh viễn.
 
-Hợp đồng tải:
+Artifact lịch sử:
 
-| Thuộc tính | Giá trị |
-|---|---:|
-| Identity | 50.000 tài xế |
-| Car / bike | 25.000 / 25.000 |
-| Chu kỳ mỗi tài xế | 1 observation / 5 giây |
-| Tổng tải | 10.000 observation/s |
-| Thời lượng | 600 giây |
-| Tổng message | 6.000.000 |
-| Segment thật | 5.000 traversal từ Tile38 test |
-| Worker | 4 |
-| Window / update | 300s / 300s |
-| Ratio giả lập | `v/vff = 0,6` |
+- `data/benchmark-results/congestion-direct-20260814-154100-result.json`;
+- `data/benchmark-results/congestion-direct-compact-20260814-160000-result.json`;
+- generator `services/location-service/cmd/congestion-load`;
+- quy trình chi tiết ở [../performance.md](../performance.md).
 
-Run baseline: `congestion-direct-20260814-154100`.
+## 5. Kế hoạch benchmark hiện tại
 
-| Metric | Giá trị |
-|---|---:|
-| Produced / failed | 6.000.000 / 0 |
-| Consumed / used | 6.000.000 / 6.000.000 |
-| Slow producer tick | 0 |
-| Producer tick max | 278,11 ms |
-| Flush / failed | 8 / 0 |
-| Flush latency avg/max | 2.290,25 / 2.531,05 ms |
-| Tile38 update/missing/failed | 10.000 / 0 / 0 |
-| Records committed | 5.970.000 |
-| Working set peak congestion | 3.783,29 MiB |
-| CPU congestion avg/max mẫu 5s | 34,86% / 173,00% |
+### Giai đoạn A — correctness nhỏ
 
-Throughput đạt nhưng RAM là rủi ro chính.
+- fixture deterministic cho average, time weight, exact→HLL, Bloom duplicate, pruning và fallback;
+- so sánh output với phép tính exact ngoài worker;
+- xác nhận car/bike độc lập và minimum 5 driver.
 
-## 4. Nguyên nhân RAM cao
+### Giai đoạn B — direct congestion
 
-Representation cũ:
+Chạy lần lượt 10k và 35k matched/s, ít nhất hai window; sau đó soak 30–60 phút. Báo cáo:
 
-```text
-segment
-→ vehicle_type
-  → driver_id
-    → []{speed float64, recorded_at time.Time}
-    → map[recorded_at_unix_nano]struct{}
-```
+- produced / failed;
+- consumed / valid / used / duplicate / dropped;
+- Kafka lag và committed offset;
+- active aggregate/bucket count;
+- Tile38 updated / missing / failed;
+- flush duration avg/p95/max;
+- CPU, RSS, Go heap, GC pause và goroutine;
+- output sample cho car/bike.
 
-Mỗi sample vừa nằm trong slice, vừa có timestamp trong hash map. `time.Time` lớn hơn `int64`, còn mỗi driver/segment tạo thêm map allocation, bucket và pointer. Trong run dense, mỗi segment có 300 car driver + 300 bike driver tại boundary 5 phút, làm số quan hệ segment-driver và overhead map rất lớn.
+Pass chỉ khi producer giữ target, worker bắt kịp, heap đạt plateau, không có flush/Tile38 error và output đúng fixture.
 
-RAM quan sát của baseline tăng theo cửa sổ:
+### Giai đoạn C — full pipeline
 
-```text
-~1 phút   578 MiB
-~3 phút 1.011 MiB
-~5 phút 1.998 MiB
-~8 phút 3.347 MiB
-peak     3.783 MiB
-```
+Dùng cùng contract tải GPS nhưng đo riêng:
 
-Prune cũ còn tái tạo timestamp map cho từng driver, tạo thêm allocation và áp lực GC.
+- HTTP accepted/rejected;
+- raw publish và raw consumer lag;
+- GraphHopper request latency/error/retry;
+- matched output rate;
+- matched consumer lag;
+- congestion/Tile38 metrics.
 
-## 5. Tối ưu đã triển khai
+Không lấy GPS input rate làm matched throughput nếu matcher đang backlog.
 
-Representation mới:
+### Giai đoạn D — dữ liệu thực
 
-```text
-segment
-→ vehicle_type
-  → driver_id
-    → sorted []{speed float64, recorded_at_unix_nano int64}
-```
+Replay long-tail theo hot/warm/cold segment, thành phố, road class, car/bike và giờ cao/thấp điểm. Báo coverage, error so với ground truth, detection delay và status flicker.
 
-Xử lý:
+## 6. Thứ tự tối ưu nếu benchmark không đạt
 
-1. Timestamp tăng dần đi fast append O(1), là đường chạy phổ biến của GPS.
-2. Timestamp cũ/out-of-order dùng binary search để tìm vị trí.
-3. Timestamp đã có bị loại ngay trên slice; không cần `seenByDriver` map.
-4. Prune so sánh `int64` với cutoff và compact slice tại chỗ.
-5. Median vẫn đọc cùng tập speed; rolling lookback và khóa chống trùng không đổi.
+1. Xác định stage backlog bằng counter/lag trước khi sửa.
+2. Với matcher: profile GraphHopper latency, batching, worker/partition alignment và replica utilization.
+3. Với congestion CPU: profile hash/accumulator merge và allocation, không đổi công thức trước khi có bằng chứng.
+4. Với congestion RAM: đo active key/bucket và heap profile; kiểm tra bucket prune/late events.
+5. Với flush: cân nhắc snapshot swap và bounded Tile38 writer pool nếu synchronous flush chặn poll đáng kể.
+6. Với replay: thiết kế checkpoint/commit riêng; không rút ngắn commit bằng cách làm mất quan hệ với successful Tile38 flush.
 
-Không đổi:
+## 7. Giới hạn kết luận
 
-- `MatchedObservation` hoặc Kafka schema.
-- Khóa `(graph_version, traversal_key, vehicle_type, driver_id, recorded_at)`.
-- Rolling lookback theo `recorded_at`.
-- Median từng driver rồi median driver ratio.
-- Ngưỡng 5 driver, car/bike, fallback, API và Tile38 schema.
-
-Trade-off: chèn event out-of-order cần dịch phần sau của slice, O(n). Nếu production có tỷ lệ out-of-order cao, phải đo riêng trước khi tăng tải.
-
-## 6. Benchmark A/B sau tối ưu
-
-Run tối ưu: `congestion-direct-compact-20260814-160000`. Input và môi trường cô lập giống baseline.
-
-| Metric | Baseline | Tối ưu | Thay đổi |
-|---|---:|---:|---:|
-| Produced / consumed / used | 6M / 6M / 6M | 6M / 6M / 6M | Không đổi |
-| Produce failed / slow tick | 0 / 0 | 0 / 0 | Không đổi |
-| Producer tick max | 278,11 ms | 233,54 ms | -16,03% |
-| Working set peak congestion | 3.783,29 MiB | 1.411,38 MiB | **-62,69%** |
-| CPU congestion average | 34,86% | 26,80% | -23,12% |
-| CPU max mẫu 5s | 173,00% | 103,44% | -40,21% |
-| Flush latency average | 2.290,25 ms | 1.763,46 ms | -23,00% |
-| Flush latency max | 2.531,05 ms | 1.911,54 ms | -24,48% |
-| Flush / failed | 8 / 0 | 8 / 0 | Không đổi |
-| Tile38 update/missing/failed | 10.000 / 0 / 0 | 10.000 / 0 / 0 | Không đổi |
-| Records committed | 5.970.000 | 5.970.000 | Không đổi |
-
-Tiết kiệm peak working set: `2.371,91 MiB`. Collector tối ưu có 115 mẫu congestion, chu kỳ 5 giây và không có lỗi lấy mẫu.
-
-## 7. Kiểm tra tính đúng của output
-
-Edge Tile38 kiểm tra sau cả hai run có cùng kết quả:
-
-```text
-car_data_sufficient  = 1
-car_driver_count     = 300
-car_sample_count     = 300
-car_ratio            = 0.6
-car_traffic_status   = MODERATE
-bike_data_sufficient = 1
-bike_driver_count    = 300
-bike_sample_count    = 300
-bike_ratio           = 0.6
-bike_traffic_status  = MODERATE
-window_seconds       = 300
-update_interval      = 300
-fallback_initial     = 360
-fallback_step        = 180
-```
-
-Unit test bao phủ duplicate timestamp, out-of-order insertion, prune, median, car/bike độc lập và fallback. `go test ./...` pass sau thay đổi.
-
-Đây là kiểm tra deterministic bằng dữ liệu synthetic, chưa thay thế accuracy validation với ground truth thực.
-
-## 8. Ý nghĩa với 222.000 segment và 35.000 point/s
-
-Benchmark direct dùng 5.000 segment nóng:
-
-```text
-10.000 point/s × 300s / 5.000 segment = 600 observation/segment/window
-```
-
-Tức khoảng 300 car + 300 bike driver/segment trong fixture. Đây là dense stress, cao hơn giả định nghiệp vụ 15–30 tài xế trên đa số segment.
-
-Nếu rải đều 10.000 point/s trên 222.000 segment:
-
-```text
-10.000 × 300 / 222.000 ≈ 13,5 observation/segment/window trước khi chia car/bike
-```
-
-Nhiều segment sẽ không đủ 5 driver cho từng loại. Production thực tế là long-tail: ít đường rất nóng và nhiều đường lạnh. Vì vậy cần benchmark phân bố long-tail và replay production, không dùng uniform distribution để kết luận coverage.
-
-Ngoại suy thô peak congestion sau tối ưu từ 10k lên 35k/s là khoảng `1.411 × 3,5 ≈ 4,9 GiB`, nhưng đây không phải capacity guarantee. GC, số quan hệ segment-driver, out-of-order, Kafka và Tile38 làm scaling phi tuyến.
-
-## 9. Vấn đề còn lại và thứ tự tối ưu
-
-1. **Kafka commit gắn với flush 5 phút.** Cả hai run consume đủ 6 triệu nhưng chỉ commit 5,97 triệu khi process kết thúc; 30.000 record cuối đã xử lý nhưng chưa commit. Nếu crash trước boundary, recovery có thể đọc lại gần một cửa sổ. Cần thiết kế commit thường xuyên hơn mà vẫn bảo đảm replay/idempotency.
-2. **Soak/heap plateau.** Hai window chưa chứng minh heap ổn định lâu dài. Cần 30–60 phút cùng heap/GC profile.
-3. **35.000 matched/s.** Phải chạy thật, không suy tuyến tính từ 10k/s.
-4. **Phân bố long-tail 222k segment.** Cần fixture hot/warm/cold và báo coverage car/bike.
-5. **Map matching full pipeline.** GraphHopper/matching là bottleneck trước congestion tại 10k GPS/s; tối ưu congestion không giải quyết ingress toàn pipeline.
-6. **Flush đồng bộ.** Worker hiện dừng poll trong lúc tính/ghi Tile38. Với nhiều active segment hơn, cân nhắc swap snapshot và flush bất đồng bộ/bounded writer pool.
-7. **Accuracy.** Cần ground truth cùng segment/time để đo speed error, ratio error, confusion matrix, detection delay và flicker.
-
-## 10. Artifact và tái hiện
-
-Baseline:
-
-- `data/benchmark-results/congestion-direct-20260814-154100-result.json`
-- `data/benchmark-results/congestion-direct-20260814-154100-cadvisor.jsonl`
-- `data/benchmark-results/congestion-direct-20260814-154100-cadvisor-errors.jsonl`
-
-Tối ưu:
-
-- `data/benchmark-results/congestion-direct-compact-20260814-160000-result.json`
-- `data/benchmark-results/congestion-direct-compact-20260814-160000-cadvisor.jsonl`
-- `data/benchmark-results/congestion-direct-compact-20260814-160000-cadvisor-errors.jsonl`
-
-Generator: `services/location-service/cmd/congestion-load`. Quy trình chạy chi tiết nằm trong `docs/performance.md`; báo cáo này là bản tổng hợp trong `docs/tech`.
+Hiện chỉ có unit/static verification cho code mới. Chưa có bằng chứng production accuracy, 35k matched/s, soak heap plateau hay end-to-end 10k GPS/s. Các nội dung này là việc phải đo, không phải cam kết hệ thống.

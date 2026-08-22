@@ -13,14 +13,15 @@ Từ ngày 14/08/2026, code, test và `docker-compose.yml` dùng cùng hợp đ�
 - Giữ các observation trong 5 phút gần nhất theo `recorded_at`.
 - Tính và publish tối đa một lần mỗi 5 phút cho mỗi segment.
 - Car và bike là hai measurement độc lập; mỗi loại đủ dữ liệu khi có ít nhất 5 driver.
-- Median từng driver rồi median các driver ratio.
-- Không dùng state machine xác nhận hai tick.
+- Một accumulator cho mỗi segment/type/window 5 phút, time-weighted average theo từng `recorded_at`; distinct driver chỉ kiểm tra sufficiency.
+- Nhãn congestion được publish trực tiếp, không dùng state machine xác nhận hai tick; TripGate lifecycle là state machine riêng trước map matching.
 - Fallback chạy độc lập: lần đầu ở phút 6, sau đó mỗi 3 phút tới `FREE`.
 - API bắt buộc chọn `vehicle_type=car|bike` và không trả trạng thái overall trộn.
 
 | File | Nội dung |
 |---|---|
-| [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md) | Bản kỹ thuật cô đọng: kiến trúc, schema, runtime, hiệu năng và target SegmentVisit |
+| [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md) | Bản kỹ thuật cô đọng: kiến trúc, schema, runtime và hiệu năng hiện tại |
+| [../../techdocs/technical-degisn.md](../../techdocs/technical-degisn.md) | Technical design as-built đầy đủ và các giới hạn đã biết |
 | [00-overview.md](00-overview.md) | Context, phạm vi và kiến trúc tổng quan |
 | [01-folder-structure.md](01-folder-structure.md) | Cấu trúc repository |
 | [02-schema.md](02-schema.md) | Schema event, observation, aggregation và Tile38 |
@@ -38,6 +39,6 @@ Tài liệu nghiệp vụ chi tiết nằm tại [`docs/congestion.md`](../conge
 ## Quy ước
 
 - `recorded_at` là thời gian của observation, lưu UTC và dùng để loại mẫu ngoài lookback.
-- `driver_count` là số tài xế phân biệt, không phải số GPS point.
+- `driver_count` là số tài xế phân biệt: exact đến 20, sau đó là ước lượng HLL; không phải số GPS point.
 - `traversal_key` định danh directed edge; hai chiều được tính độc lập.
 - Giá trị chưa được đo bằng replay production phải được ghi rõ là giả định hoặc quyết định mở.

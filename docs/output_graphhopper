@@ -1,0 +1,116 @@
+{
+  "hints": {},
+  "info": {
+    "copyrights": [
+      "GraphHopper", 
+      "OpenStreetMap contributors"
+    ],
+    "took": 178,// thời gian xử lí 178 ms
+    "road_data_timestamp": "2026-07-20T20:21:16Z"// thời điểm dữ liệu road graph được xử dụng
+  },
+  // danh sách phuognw án tuyến đường
+  "paths": [
+    {
+      "distance": 780.314,// khoảng cách tyến đường sau khi matching
+      "weight": 9.223372036854775e12,//Chi phí nội bộ mà thuật toán routing sử dụng để so sánh các tuyến đường
+      "time": 98886,// thời gian di chuyển trên tuyến matched đơn vị milisecond
+      "transfers": 0,
+      "legs": [],
+      "points_encoded": true,//Cho biết nếu geometry được trả dưới dạng polyline thì polyline được encode.
+      "points_encoded_multiplier": 100000,
+      "snapped_waypoints": ""
+    }
+  ],
+  "map_matching": {
+    "original_distance": 96.67467234565662,// Tổng khoảng cách của chuỗi GPS gốc trước khi snap vào road graph, đơn vị mét.
+    "distance": 780.314,//Khoảng cách tuyến sau khi GraphHopper ghép GPS vào đường.
+    "time": 98886 //Thời gian di chuyển ước tính của matched route, đơn vị millisecond
+  },
+  // danh sách cạnh đã đi qua Đây là danh sách cạnh GraphHopper đã đi qua, theo thứ tự di chuyển.
+  "traversal_keys": [
+    5501961,
+    5501956,
+    5501944,
+    5501942,
+    5501961,
+    5501960,
+    5501346,
+    5501314,
+    5501306,
+    5501272,
+    5501270,
+    5501268,
+    5504004,
+    5503999,
+    5503987,
+    5503983,
+    5503979,
+    5503963,
+    5503965,
+    5503969,
+    5503970,
+    5502136,
+    5502132,
+    5501955,
+    5501949
+  ]
+}
+
+
+{
+  "paths": [
+    {
+      "distance": 1690.153,
+      "time": 152260
+    }
+  ],
+  "map_matching": {
+    "original_distance": 1413.3434202774804,
+    "distance": 1690.153,
+    "time": 152260
+  },
+  "traversal_keys": [
+    5382708,
+    5382734,
+    5382582
+  ],
+  "matched_transitions": [
+    {
+      "from_point_index": 0,
+      "to_point_index": 1,
+      "segments": [
+        {
+          "traversal_key": 5382708,
+          "matched_distance_m": 22.361,
+          "baseline_duration_ms": 1342
+        },
+        {
+          "traversal_key": 5382734,
+          "matched_distance_m": 8.884,
+          "baseline_duration_ms": 533
+        },
+        {
+          "traversal_key": 5382582,
+          "matched_distance_m": 165.896,
+          "baseline_duration_ms": 9954
+        }
+      ]
+    },
+    {
+      "from_point_index": 1,
+      "to_point_index": 2,
+      "segments": [
+        {
+          "traversal_key": 5382016,
+          "matched_distance_m": 9.728,
+          "baseline_duration_ms": 584
+        },
+        {
+          "traversal_key": 5382118,
+          "matched_distance_m": 18.58,
+          "baseline_duration_ms": 1115
+        }
+      ]
+    }
+  ]
+}

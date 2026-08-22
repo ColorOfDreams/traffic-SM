@@ -13,6 +13,8 @@ Simulator/thiết bị GPS
 → POST /locations (CSV 19 cột)
 → CanonicalEvent
 → Kafka gps.raw.v2, key=driver_id
+→ TripGate ONLINE/PENDING_START/ACTIVE
+→ Kafka compacted driver.trip-gate.v1, key=driver_id
 → match worker + GraphHopper
 → MatchedObservation
 → Kafka gps.matched.v2, key=graph_version:traversal_key
@@ -37,8 +39,9 @@ Hợp đồng quan trọng:
 
 - `lat/lng` dùng đơn vị độ.
 - `speed` chuẩn hóa về m/s; tốc độ `0` được giữ.
-- `horizontal_acc` dùng mét; record từ `20m` trở lên vẫn đi Kafka/map matching nhưng speed không được dùng cho congestion.
-- Speed ngoài `0–120 km/h` thành `null`; congestion yêu cầu thêm `speed_acc <=5m/s`.
+- `horizontal_acc` dùng mét; `IN TRIP` lớn hơn `20m` bị lọc khỏi luồng location. Giá trị đúng `20m` vẫn được map matching nhưng không dùng làm speed observation.
+- Speed ngoài `0–120 km/h` thành `null`; `IN TRIP` có `speed_acc >5m/s` hoặc `vertical_acc >30m` bị lọc khỏi luồng location.
+- `status=OFFLINE` bị lọc. `ONLINE` được publish như lifecycle control ngay cả khi accuracy thấp, nhưng không được đưa vào trace hoặc GraphHopper.
 - Thời gian nguồn được hiểu theo `Asia/Ho_Chi_Minh`, chuyển thành UTC trong `recorded_at`.
 - Chỉ `status=IN TRIP` tham gia congestion.
 - Vehicle được chuẩn hóa về `car` hoặc `bike`.
@@ -48,6 +51,8 @@ HTTP `202` chỉ xác nhận event hợp lệ đã được publish vào Kafka, 
 ## 2. Trace và map matching
 
 Mỗi driver có buffer riêng:
+
+Trước trace, TripGate xử lý lifecycle: `ONLINE → PENDING_START → ACTIVE`. `PENDING_START` chỉ mở khi có hai tick từ `2m/s`, dịch chuyển `10m`, hoặc chờ đủ `30s`. Điểm đứng cuối chuyến được giữ tối đa `60s`: nếu xe chạy tiếp chúng trở lại trace; nếu nhận `ONLINE` chúng bị bỏ và trace đóng ngay. State transition được lưu vào compacted topic `driver.trip-gate.v1`; state làm việc dùng chung trong RAM của các match worker.
 
 | Thuộc tính | Giá trị runtime |
 |---|---:|
@@ -80,13 +85,13 @@ Luồng tổng hợp:
 
 ```text
 MatchedObservation
-→ deduplicate segment/type/driver/recorded_at
-→ tại mỗi lần tính, loại mẫu có recorded_at cũ hơn now-300s
-→ median speed của từng driver trên segment
-→ driver_ratio = clamp(driver_median_speed/reference_speed, 0, 1)
+→ xác định tumbling event-time window 5 phút
+→ cộng ratio × time_weight trực tiếp vào accumulator
+→ chờ grace 90 giây rồi final
+→ time-weighted average ratio, trọng số theo từng recorded_at gần 1–2
 → với từng vehicle_type: yêu cầu distinct driver >= 5
-→ vehicle_ratio = median(driver_ratio cùng loại)
-→ phân loại car/bike độc lập theo 0.7/0.5/0.2
+→ score = 1-ratio; driver count không tham gia severity
+→ phân loại car/bike độc lập theo score 0.3/0.5/0.8
 → publish từng loại tối đa một lần mỗi chu kỳ 300s
 ```
 

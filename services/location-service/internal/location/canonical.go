@@ -14,6 +14,7 @@ const (
 	sourceTimeLayout                        = "1/2/2006 15:04"
 	congestionHorizontalAccuracyLimitMeters = 20.0
 	congestionSpeedAccuracyLimitMPS         = 5.0
+	matchingVerticalAccuracyLimitMeters     = 30.0
 	maxPlausibleSpeedMPS                    = 120.0 / 3.6
 )
 
@@ -55,10 +56,25 @@ type CSVStats struct {
 	FilteredHorizontalAccuracy int
 }
 
+type CSVDecision struct {
+	Row      int             `json:"row"`
+	Decision string          `json:"decision"`
+	Reason   string          `json:"reason"`
+	Event    *CanonicalEvent `json:"event,omitempty"`
+}
+
 // Hàm đọc tuần tự toàn bộ CSV, input là toàn bộ CSV
 func ProcessCSV(
 	input io.Reader,
 	handleEvent func(CanonicalEvent),
+) (CSVStats, *CSVInputError) {
+	return ProcessCSVWithDecisions(input, handleEvent, nil)
+}
+
+func ProcessCSVWithDecisions(
+	input io.Reader,
+	handleEvent func(CanonicalEvent),
+	handleDecision func(CSVDecision),
 ) (CSVStats, *CSVInputError) {
 	stats := CSVStats{}
 
@@ -87,18 +103,44 @@ func ProcessCSV(
 
 	processRecord := func(record []string, readErr error) {
 		stats.Received++
+		row := stats.Received + 1
 		if readErr != nil || len(record) != len(csvColumns) {
 			stats.Rejected++
+			if handleDecision != nil {
+				reason := "malformed_csv_row"
+				if readErr != nil {
+					reason = readErr.Error()
+				}
+				handleDecision(CSVDecision{Row: row, Decision: "rejected", Reason: reason})
+			}
 			return
 		}
 		event, parseErr := parseRecord(record, columnIndexes)
 		if parseErr != nil {
 			stats.Rejected++
+			if handleDecision != nil {
+				handleDecision(CSVDecision{Row: row, Decision: "rejected", Reason: parseErr.Error()})
+			}
 			return
 		}
-		if !event.MatchingCandidate {
+		if !event.MatchingCandidate && !event.LifecycleControl {
 			stats.Filtered++
+			if event.HorizontalAcc > congestionHorizontalAccuracyLimitMeters {
+				stats.FilteredHorizontalAccuracy++
+			}
+			if handleDecision != nil {
+				copyEvent := event
+				handleDecision(CSVDecision{Row: row, Decision: "filtered", Reason: canonicalFilterReason(event), Event: &copyEvent})
+			}
 			return
+		}
+		if handleDecision != nil {
+			copyEvent := event
+			reason := "matching_candidate"
+			if event.LifecycleControl {
+				reason = "lifecycle_control"
+			}
+			handleDecision(CSVDecision{Row: row, Decision: "accepted", Reason: reason, Event: &copyEvent})
 		}
 		handleEvent(event)
 	}
@@ -121,6 +163,28 @@ func ProcessCSV(
 		}
 	}
 	return stats, nil
+}
+
+func canonicalFilterReason(event CanonicalEvent) string {
+	if event.Status != "IN TRIP" {
+		return "status_not_in_trip"
+	}
+	if event.VehicleType == nil {
+		return "unknown_vehicle_type"
+	}
+	if event.HorizontalAcc < 0 {
+		return "invalid_horizontal_accuracy"
+	}
+	if event.HorizontalAcc > congestionHorizontalAccuracyLimitMeters {
+		return "horizontal_accuracy_above_20m"
+	}
+	if event.SpeedAcc != nil && *event.SpeedAcc > congestionSpeedAccuracyLimitMPS {
+		return "speed_accuracy_above_5mps"
+	}
+	if event.VerticalAcc != nil && *event.VerticalAcc > matchingVerticalAccuracyLimitMeters {
+		return "vertical_accuracy_above_30m"
+	}
+	return "not_matching_candidate"
 }
 
 func positionalColumnIndexes() map[string]int {
@@ -209,9 +273,13 @@ func parseRecord(record []string, indexes map[string]int) (CanonicalEvent, error
 	if !valid {
 		qualityFlags = append(qualityFlags, "invalid_bearing_acc")
 	}
-	horizontalAcc, err := nonNegativeNumber(text("horizontal_acc"), "horizontal_acc")
+	horizontalAcc, err := requiredNumber(text("horizontal_acc"), "horizontal_acc")
 	if err != nil {
 		return CanonicalEvent{}, err
+	}
+	horizontalAccValid := horizontalAcc >= 0
+	if !horizontalAccValid {
+		qualityFlags = append(qualityFlags, "invalid_horizontal_acc")
 	}
 	speed, valid := optionalSpeed(text("speed"))
 	if !valid {
@@ -266,8 +334,14 @@ func parseRecord(record []string, indexes map[string]int) (CanonicalEvent, error
 	if err != nil {
 		return CanonicalEvent{}, err
 	}
-	matchingCandidate := vehicleType != nil
+	lifecycleControl := vehicleType != nil && status == "ONLINE"
+	matchingCandidate := vehicleType != nil &&
+		status == "IN TRIP" &&
+		horizontalAccValid && horizontalAcc <= congestionHorizontalAccuracyLimitMeters &&
+		(speedAcc == nil || *speedAcc <= congestionSpeedAccuracyLimitMPS) &&
+		(verticalAcc == nil || *verticalAcc <= matchingVerticalAccuracyLimitMeters)
 	speedObservationCandidate := status == "IN TRIP" &&
+		matchingCandidate &&
 		speed != nil &&
 		speedAcc != nil && *speedAcc <= congestionSpeedAccuracyLimitMPS &&
 		horizontalAcc < congestionHorizontalAccuracyLimitMeters
@@ -294,6 +368,7 @@ func parseRecord(record []string, indexes map[string]int) (CanonicalEvent, error
 		Distance:                  distance,
 		RecordedAt:                recordedAt,
 		MatchingCandidate:         matchingCandidate,
+		LifecycleControl:          lifecycleControl,
 		SpeedObservationCandidate: speedObservationCandidate,
 		QualityFlags:              qualityFlags,
 	}, nil

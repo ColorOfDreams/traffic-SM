@@ -3,11 +3,28 @@ package ui
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/ColorOfDreams/traffic-system/services/location-service/internal/location"
 )
 
 type ErrorResponse struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+type InputFilterPreviewResponse struct {
+	Stats     InputFilterPreviewStats `json:"stats"`
+	Decisions []location.CSVDecision  `json:"decisions"`
+}
+
+type InputFilterPreviewStats struct {
+	Received                   int `json:"received"`
+	Accepted                   int `json:"accepted"`
+	MatchingCandidates         int `json:"matching_candidates"`
+	LifecycleControls          int `json:"lifecycle_controls"`
+	Filtered                   int `json:"filtered"`
+	Rejected                   int `json:"rejected"`
+	FilteredHorizontalAccuracy int `json:"filtered_horizontal_accuracy"`
 }
 
 type GraphEdgesResponse struct {

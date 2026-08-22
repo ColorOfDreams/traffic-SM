@@ -64,7 +64,7 @@ Giá trị hợp lệ:
 - `requests_per_minute`: `12`, `30`, `60`.
 - `bike_percent`: `0..100`.
 - `scenario`: `normal`, `rush_hour`, `stop_go`, `realistic`.
-- `city`: hiện chỉ `hanoi`.
+- `city`: `hanoi`, `hochiminh` hoặc `all`. Với `all`, `driver_count` là số tài xế mỗi thành phố và tổng tải gấp đôi.
 
 Run đi qua các phase `preparing_routes → running_load → completed`; trạng thái có thể là `running`, `completed`, `failed`, `stopped`. Chỉ một run được hoạt động tại một thời điểm. State nằm trong RAM và mất khi restart container.
 
@@ -76,7 +76,7 @@ expected_points = driver_count × requests_per_minute × duration_seconds / 60
 
 `realistic` vẫn deterministic theo `seed`, nhưng mỗi driver có cruise factor riêng, các lần dừng ngắn không đồng bộ, GPS position/bearing noise và speed accuracy biến thiên. Route là đường thật do GraphHopper tạo; chế độ này không dùng LLM để sáng tạo tọa độ.
 
-`rush_hour` dùng weighted route selection để dồn phần lớn driver vào các anchor Cầu Giấy, Đống Đa, Cửa Nam và Hai Bà Trưng. Route hotspot có stop-and-go và speed ratio thấp hơn route thường; seed vẫn quyết định kết quả để demo có thể lặp lại.
+`rush_hour` ưu tiên driver quanh các nút giao, cầu và trục thường đông của từng thành phố nhưng vẫn giữ lưu lượng trên tuyến thường. Mỗi anchor có một mức cường độ riêng để kết quả có đủ FREE, MODERATE, SLOW và CONGESTED; hotspot nặng có stop-and-go. Seed vẫn quyết định kết quả để demo có thể lặp lại.
 
 Để dùng dữ liệu nguồn thật, gọi `/replays` hoặc mở trang Congestion. Replay giữ nguyên GPS/nghiệp vụ nguồn, chỉ dịch timeline về hiện tại và namespace lại `driver_id`.
 

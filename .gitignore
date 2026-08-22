@@ -18,5 +18,6 @@ Thumbs.db
 
 # Generated build caches and temporary screenshots
 .gocache/
+.gocache-simulator/
 services/*/.cache/
 .tmp-*.png

@@ -86,43 +86,69 @@ func NewEngine(config Config, pool routes.Pool) (*Engine, error) {
 		return nil, errors.New("scenario must be normal, rush_hour, stop_go, or realistic")
 	}
 
-	preparedByVehicle := map[string][]*preparedRoute{"car": {}, "bike": {}}
+	preparedByCityVehicle := make(map[string]map[string][]*preparedRoute)
 	for _, template := range pool.Routes {
+		city := template.City
+		if city == "" && pool.City != "all" {
+			city = pool.City
+		}
+		if city != "hanoi" && city != "hochiminh" {
+			return nil, fmt.Errorf("route %s has invalid city %q", template.ID, city)
+		}
+		template.City = city
 		prepared, err := prepareRoute(template)
 		if err != nil {
 			return nil, fmt.Errorf("prepare route %s: %w", template.ID, err)
 		}
-		preparedByVehicle[template.VehicleType] = append(preparedByVehicle[template.VehicleType], prepared)
+		if preparedByCityVehicle[city] == nil {
+			preparedByCityVehicle[city] = map[string][]*preparedRoute{"car": {}, "bike": {}}
+		}
+		preparedByCityVehicle[city][template.VehicleType] = append(preparedByCityVehicle[city][template.VehicleType], prepared)
 	}
-	if config.BikePercent > 0 && len(preparedByVehicle["bike"]) == 0 {
-		return nil, errors.New("route pool has no bike routes")
+	cities := make([]string, 0, len(preparedByCityVehicle))
+	for city, preparedByVehicle := range preparedByCityVehicle {
+		if config.BikePercent > 0 && len(preparedByVehicle["bike"]) == 0 {
+			return nil, fmt.Errorf("route pool has no bike routes for %s", city)
+		}
+		if config.BikePercent < 100 && len(preparedByVehicle["car"]) == 0 {
+			return nil, fmt.Errorf("route pool has no car routes for %s", city)
+		}
+		cities = append(cities, city)
 	}
-	if config.BikePercent < 100 && len(preparedByVehicle["car"]) == 0 {
-		return nil, errors.New("route pool has no car routes")
+	if len(cities) == 0 || config.DriverCount%len(cities) != 0 {
+		return nil, errors.New("driver count must split evenly across route-pool cities")
 	}
+	sort.Strings(cities)
 
 	random := rand.New(rand.NewSource(config.Seed))
 	engine := &Engine{config: config, random: random, drivers: make([]driverState, config.DriverCount)}
-	bikeCount := int(math.Round(float64(config.DriverCount) * float64(config.BikePercent) / 100))
-	vehicleTypes := make([]string, config.DriverCount)
-	for index := range vehicleTypes {
-		if index < bikeCount {
-			vehicleTypes[index] = "bike"
-		} else {
-			vehicleTypes[index] = "car"
+	type driverAssignment struct {
+		city        string
+		vehicleType string
+	}
+	driversPerCity := config.DriverCount / len(cities)
+	assignments := make([]driverAssignment, 0, config.DriverCount)
+	for _, city := range cities {
+		bikeCount := int(math.Round(float64(driversPerCity) * float64(config.BikePercent) / 100))
+		for index := 0; index < driversPerCity; index++ {
+			vehicleType := "car"
+			if index < bikeCount {
+				vehicleType = "bike"
+			}
+			assignments = append(assignments, driverAssignment{city: city, vehicleType: vehicleType})
 		}
 	}
-	random.Shuffle(len(vehicleTypes), func(left, right int) {
-		vehicleTypes[left], vehicleTypes[right] = vehicleTypes[right], vehicleTypes[left]
+	random.Shuffle(len(assignments), func(left, right int) {
+		assignments[left], assignments[right] = assignments[right], assignments[left]
 	})
 
-	for index, vehicleType := range vehicleTypes {
-		vehicleRoutes := preparedByVehicle[vehicleType]
+	for index, assignment := range assignments {
+		vehicleRoutes := preparedByCityVehicle[assignment.city][assignment.vehicleType]
 		route := chooseRoute(vehicleRoutes, config.Scenario, random)
 		phase := random.Float64() * 90
 		engine.drivers[index] = driverState{
-			id:           fmt.Sprintf("sim-%s-%06d", config.RunID, index),
-			vehicleType:  vehicleType,
+			id:           fmt.Sprintf("sim-%s-%s-%06d", config.RunID, assignment.city, index),
+			vehicleType:  assignment.vehicleType,
 			route:        route,
 			progressM:    random.Float64() * route.totalM,
 			cruiseFactor: 0.85 + random.Float64()*0.3,
@@ -251,18 +277,20 @@ func chooseRoute(vehicleRoutes []*preparedRoute, scenario string, random *rand.R
 	}
 	totalWeight := 0.0
 	for _, route := range vehicleRoutes {
-		weight := math.Max(1, route.template.RushHourWeight)
-		totalWeight += weight * weight
+		totalWeight += rushHourSelectionWeight(route.template.RushHourWeight)
 	}
 	selected := random.Float64() * totalWeight
 	for _, route := range vehicleRoutes {
-		weight := math.Max(1, route.template.RushHourWeight)
-		selected -= weight * weight
+		selected -= rushHourSelectionWeight(route.template.RushHourWeight)
 		if selected <= 0 {
 			return route
 		}
 	}
 	return vehicleRoutes[len(vehicleRoutes)-1]
+}
+
+func rushHourSelectionWeight(weight float64) float64 {
+	return 1 + 0.6*clamp(weight-1, 0, 5)
 }
 
 func initialScenarioFactor(scenario string, phase, rushHourWeight float64) float64 {
@@ -275,10 +303,10 @@ func scenarioFactor(scenario string, elapsedSeconds, rushHourWeight float64) flo
 	case ScenarioRushHour:
 		intensity := clamp((math.Max(1, rushHourWeight)-1)/5, 0, 1)
 		cycle := math.Mod(elapsedSeconds, 75)
-		if intensity >= 0.6 && cycle < 12+10*intensity {
+		if intensity >= 0.8 && cycle < 5+7*intensity {
 			return 0.03
 		}
-		return clamp(0.62-0.44*intensity+0.07*math.Sin(elapsedSeconds/9), 0.06, 0.72)
+		return clamp(0.84-0.68*intensity+0.07*math.Sin(elapsedSeconds/9), 0.06, 0.92)
 	case ScenarioStopGo:
 		cycle := math.Mod(elapsedSeconds, 90)
 		switch {

@@ -1,0 +1,14 @@
+- cách tính congesiton khác 
+- performance + case + UIs
+
+- Xác định đọ ưu tiên chính xác hay người dùng
+- case khó :  2 đầu chặn là đỏ nhưng ở giữa lại xanh trên 1 đoạn segment
+- case khó ; ở gần bệnh viên, hoặc 1 số nơi thì nhiều xe đi chậm lại trả khách , còn ở đường bình thường vẫn đi udonwgf
+
+- Các case thực sự quan trọng :
+- Case 1 : Phân tích dữ liệu và lọc trước khi cho vào map matching, và xử lí map maching : hoàn thành 100%
+- Case 2 : Phân tích dữ liệu trước khi đưa vào congestion (30%) 
+- Case 3 : Công thức tính congestion (70%)
+- case 4 : Bài toán ít dữ liệu đầu vào (80%)
+- case 5 : performance (80% )
+- case 6 ; xe máy , ô tô (80%)

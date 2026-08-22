@@ -9,30 +9,80 @@ export type TrafficPerformanceSample = {
   total_ms: number
 }
 
+export type DurationHistogramSnapshot = {
+  count: number
+  average_ms: number
+  max_ms: number
+  cumulative_buckets_ms?: Record<string, number>
+}
+
 export type PipelinePerformanceSnapshot = {
+  started_at: string
   generated_at: string
+  uptime_ms: number
   runtime: {
     congestion_window_seconds: number
     congestion_update_interval_seconds: number
     demo_controls_enabled: boolean
   }
   api: {
+    requests: number
     gps_received: number
     gps_published: number
     gps_rejected: number
+    gps_filtered: number
+    gps_filtered_horizontal_accuracy: number
+    kafka_publish_failed: number
+    kafka_pending_peak: number
+    csv_processing_latency: DurationHistogramSnapshot
+    kafka_delivery_wait_latency: DurationHistogramSnapshot
+    latency: DurationHistogramSnapshot
   }
   match: {
     raw_consumed: number
+    raw_committed: number
+    decode_failed: number
+    points_accepted: number
+    ignored_non_increasing: number
+    gap_resets: number
+    points_dropped_on_gap: number
+    duration_flushes: number
+    points_dropped_on_duration: number
+    inactive_drivers_removed: number
+    points_dropped_inactive: number
     matched: number
     unmatched: number
     traffic_eligible: number
+    requests_failed: number
+    retry_attempts: number
+    retrying_workers: number
+    buffered_drivers: number
+    buffered_points: number
+    kafka_publish_failed: number
+    traces: number
+    trace_points: number
+    observations: number
+    latency: DurationHistogramSnapshot
   }
   congestion: {
     consumed: number
     used: number
+    decode_failed: number
+    ignored_unmatched: number
+    ignored_ineligible: number
+    ignored_status: number
+    ignored_speed: number
+    ignored_missing_traversal_key: number
+    ignored_missing_reference_speed: number
+    flushes: number
+    flush_failed: number
     buckets_flushed: number
+    records_committed: number
     tile38_updates: number
+    tile38_missing_edges: number
     tile38_failed: number
+    flush_latency: DurationHistogramSnapshot
+    tile38_latency: DurationHistogramSnapshot
   }
 }
 

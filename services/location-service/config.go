@@ -60,12 +60,12 @@ func loadConfig() (appConfig, error) {
 		return appConfig{}, fmt.Errorf("TRACE_FLUSH_INTERVAL must be a positive duration")
 	}
 	congestionWindow, err := time.ParseDuration(environmentValue("CONGESTION_WINDOW", "5m"))
-	if err != nil || congestionWindow <= 0 {
-		return appConfig{}, fmt.Errorf("CONGESTION_WINDOW must be a positive duration")
+	if err != nil || congestionWindow != 5*time.Minute {
+		return appConfig{}, fmt.Errorf("CONGESTION_WINDOW must be exactly 5m")
 	}
 	congestionUpdateInterval, err := time.ParseDuration(environmentValue("CONGESTION_UPDATE_INTERVAL", "5m"))
-	if err != nil || congestionUpdateInterval <= 0 || congestionUpdateInterval > congestionWindow {
-		return appConfig{}, fmt.Errorf("CONGESTION_UPDATE_INTERVAL must be positive and no greater than CONGESTION_WINDOW")
+	if err != nil || congestionUpdateInterval != congestionWindow {
+		return appConfig{}, fmt.Errorf("CONGESTION_UPDATE_INTERVAL must equal CONGESTION_WINDOW")
 	}
 	matchCount, err := integerEnvironment("MATCH_COUNT", "8")
 	if err != nil {
@@ -130,6 +130,7 @@ func loadConfig() (appConfig, error) {
 			Brokers:             brokers,
 			RawTopic:            rawTopic,
 			MatchedTopic:        environmentValue("KAFKA_MATCHED_TOPIC", "gps.matched"),
+			GateStateTopic:      environmentValue("KAFKA_TRIP_GATE_TOPIC", "driver.trip-gate.v1"),
 			ConsumerGroup:       environmentValue("KAFKA_MATCHER_GROUP", "location-map-matching-v2"),
 			InactivityTimeout:   inactivityTimeout,
 			TraceFlushInterval:  traceFlushInterval,

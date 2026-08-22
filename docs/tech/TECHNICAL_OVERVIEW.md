@@ -25,14 +25,16 @@ GPS devices / simulator
 → POST /locations (CSV 19 cột, tối đa 10 MiB)
 → CanonicalEvent
 → Kafka gps.raw.v2, key=driver_id
+→ TripGate ONLINE/PENDING_START/ACTIVE
+→ compacted state driver.trip-gate.v1
 → trace RAM theo driver
 → GraphHopper map matching
 → MatchedObservation
 → Kafka gps.matched.v2, key=graph_version:traversal_key
-→ validate + deduplicate
-→ rolling lookback 5 phút theo segment + vehicle + driver
-→ median speed từng driver
-→ median ratio giữa các driver cùng loại xe
+→ validate và aggregate vào tumbling event-time window 5 phút
+→ một accumulator theo segment + vehicle + window
+→ time-weighted average ratio theo từng recorded_at, grace 90 giây
+→ distinct driver kiểm tra sufficiency
 → FREE / MODERATE / SLOW / CONGESTED
 → Tile38 snapshot
 → POST /ui/traffic/query
@@ -55,15 +57,15 @@ Quy tắc chính:
 
 - `recorded_at` được dựng từ thời gian nguồn Việt Nam rồi chuẩn hóa UTC.
 - Speed dùng `m/s`; `<0` hoặc `>33,33 m/s` (`120 km/h`) thành `null`; `0` hợp lệ.
-- `horizontal_acc >=20m` vẫn vào Kafka và map matching nhưng không được dùng làm speed observation.
-- Congestion chỉ nhận speed khi `horizontal_acc <20m`, có `speed_acc <=5m/s`, `status=IN TRIP` và speed hợp lệ.
+- `IN TRIP` có `horizontal_acc >20m`, `vertical_acc >30m` hoặc `speed_acc >5m/s` bị lọc khỏi luồng location; `status=OFFLINE` bị lọc hoàn toàn.
+- `ONLINE` được giữ làm lifecycle control kể cả khi accuracy thấp nhưng không vào GraphHopper. Congestion chỉ nhận speed `IN TRIP` khi `horizontal_acc <20m`, có `speed_acc` và speed hợp lệ.
 - Sentinel như `-1` ở field tùy chọn thành `null`/`quality_flags`, không làm hỏng toàn record.
 - Vehicle được chuẩn hóa thành `car` hoặc `bike`; hai nhánh không trộn dữ liệu.
 - HTTP `202` chỉ xác nhận event hợp lệ đã publish Kafka, không xác nhận matching/congestion hoàn tất.
 
 Schema runtime quan trọng:
 
-- `CanonicalEvent`: GPS đã chuẩn hóa cùng cờ `matching_candidate`, `speed_observation_candidate`, `quality_flags`.
+- `CanonicalEvent`: GPS đã chuẩn hóa cùng cờ `matching_candidate`, `lifecycle_control`, `speed_observation_candidate`, `quality_flags`.
 - `MatchedObservation`: `graph_version`, driver/time/speed/status/vehicle, match flags, `traversal_key`, road class và reference metadata.
 - `point_index` chỉ có ý nghĩa trong một trace, không phải định danh toàn cục.
 
@@ -72,6 +74,7 @@ Schema runtime quan trọng:
 ```text
 gps.raw.v2
 → 8 match workers
+→ TripGate theo driver
 → buffer theo driver_id
 → flush theo recorded_at mỗi 30s
 → giữ 2 point lookahead
@@ -83,6 +86,8 @@ gps.raw.v2
 Tham số chính: `MATCH_COUNT=8`, `MATCH_POLL_SIZE=100`, `TRACE_FLUSH_INTERVAL=30s`, `TRACE_LOOKAHEAD_COUNT=2`, `TRACE_MAX_POINT_GAP=20s`, `GRAPHHOPPER_TIMEOUT=5s`.
 
 Trace cần ít nhất 5 point mới tại mốc flush; nếu chưa đủ thì chờ mốc tiếp theo. Road class tham gia traffic: `motorway`, `trunk`, `primary`, `secondary`, `tertiary` và biến thể `_link`. Residential/service vẫn có thể match nhưng không dùng cho congestion.
+
+TripGate xác nhận ACTIVE bằng hai tick từ `2m/s`, displacement `10m` hoặc timeout `30s`. Stop đang ACTIVE được giữ tối đa `60s`: chạy lại thì trả vào trace; chuyển ONLINE thì bỏ stop, terminal flush và xóa overlap/anchor. Transition được changelog vào compacted topic `driver.trip-gate.v1`; processing guarantee là at-least-once/idempotent theo raw source offset.
 
 GraphHopper hiện trả cả:
 
@@ -96,9 +101,10 @@ Go runtime hiện chỉ publish dữ liệu dựa trên `matched_points`; `match
 | Topic | Key | Value | Consumer group |
 |---|---|---|---|
 | `gps.raw.v2` | `driver_id` | `CanonicalEvent` | `location-map-matching-raw-v2` |
+| `driver.trip-gate.v1` | `driver_id` | `DriverTripGateState` | restore trực tiếp khi location-service khởi động |
 | `gps.matched.v2` | `graph_version:traversal_key` | `MatchedObservation` | `location-congestion-matched-v2` |
 
-Cả hai topic có 8 partition, replication factor 1; auto-create bị tắt. `location-service` dùng `franz-go`; simulator và UI chỉ giao tiếp HTTP.
+Cả ba topic runtime có 8 partition, replication factor 1; auto-create bị tắt. `driver.trip-gate.v1` dùng `cleanup.policy=compact`. `location-service` dùng `franz-go`; simulator và UI chỉ giao tiếp HTTP.
 
 - Raw được commit sau khi xử lý/publish matched thành công.
 - Congestion giữ offset mới nhất theo topic-partition và chỉ commit sau flush Tile38 thành công.
@@ -116,32 +122,32 @@ Observation cần đồng thời: `matched=true`, `traffic_eligible=true`, `spee
 ```text
 graph_version + traversal_key
 → vehicle_type
-  → driver_id
-    → sorted []{speed float64, recordedAtUnixNano int64}
+  → event-time window 5 phút
+    → weighted_ratio_sum + total_weight + sample_count + exact-driver[20]/HLL[256] + Bloom[8192 bit]
 ```
 
-Event đúng thứ tự append O(1); event muộn chèn bằng binary search; timestamp trùng bị loại; prune compact slice tại chỗ.
+Mỗi observation cập nhật aggregate O(1). Bucket kết thúc trước rolling cutoff bị xóa; không còn speed slice hoặc median theo driver.
 
 ### Window và công thức
 
 Mặc định mỗi 5 phút (có thể override `CONGESTION_WINDOW`/`CONGESTION_UPDATE_INTERVAL` khi demo):
 
 ```text
-window_start = update_time - 5 phút
-driver_speed = median(speed observations của driver)
-driver_ratio = clamp(driver_speed / vehicle_reference_speed, 0, 1)
-vehicle_ratio = median(driver_ratio của driver cùng vehicle_type)
+window_start = floor(recorded_at / 5 phút)
+ratio = clamp(speed / vehicle_reference_speed, 0, 1)
+time_weight = 1 + (recorded_at-window_start)/300s
+vehicle_ratio = Σ(ratio × time_weight) / Σ(time_weight)
 vehicle_score = 1 - vehicle_ratio
 ```
 
-Mỗi driver có một phiếu dù gửi bao nhiêu point. `car` và `bike` đủ dữ liệu độc lập khi có ít nhất 5 driver phân biệt.
+`car` và `bike` đủ dữ liệu độc lập khi HLL ước lượng ít nhất 5 driver phân biệt. Driver count không tham gia severity.
 
-| Ratio | Status |
+| Score | Status |
 |---:|---|
-| `>=0,7` | `FREE` |
-| `>=0,5` và `<0,7` | `MODERATE` |
-| `>=0,2` và `<0,5` | `SLOW` |
-| `<0,2` | `CONGESTED` |
+| `<=0,3` | `FREE` |
+| `>0,3` và `<=0,5` | `MODERATE` |
+| `>0,5` và `<=0,8` | `SLOW` |
+| `>0,8` | `CONGESTED` |
 
 Kết quả đủ dữ liệu được publish trực tiếp; không còn state machine xác nhận hai tick.
 
@@ -188,41 +194,15 @@ Sau tối ưu representation RAM:
 
 Peak RAM giảm `62,69%` mà output deterministic không đổi. Chưa được suy ra capacity `35.000 matched/s`; chưa có soak 30–60 phút, long-tail 222k segment hoặc replay production để đo accuracy/coverage.
 
-## 9. Target SegmentVisit — chưa triển khai
+## 9. Quyết định hiện tại và việc còn mở
 
-Mục tiêu là giảm ảnh hưởng của tần suất gửi GPS và xe dừng cá nhân:
+Congestion worker không triển khai SegmentVisit, median từng driver, personal-stop hay peer-consensus. Pickup/dropoff có bằng chứng `ONLINE` được TripGate xử lý trước map matching. Worker cũng không loại nhóm xe đứng chỉ vì vẫn có xe khác di chuyển, vì đèn đỏ cho phép rẽ có thể tạo cùng mẫu.
 
-```text
-GraphHopper matched_points + matched_transitions
-→ MatchedSegmentTraversal
-→ SegmentVisit
-→ latest completed valid visit / driver
-→ DriverRepresentativeSpeed
-→ recency-weighted median giữa driver
-→ ratio/status hiện tại
-```
+Việc còn mở là replay ground truth để đo sai số HLL/Bloom, ảnh hưởng tần suất GPS, message trùng, coverage, detection delay và flicker. Chỉ bổ sung POI/pickup-zone hoặc traversal theo hướng rẽ khi dữ liệu thật chứng minh cần thiết.
 
-Hợp đồng đề xuất:
-
-- `MatchedSegmentTraversal`: event versioned theo directed segment, có deterministic `event_id`, interval GPS nguồn, `matched_distance_m`, `segment_length_m`, baseline duration và quality flags.
-- `SegmentVisit`: driver + segment + vehicle + visit; entry/exit, distance, elapsed time, completed/reason, stop time, nullable visit speed.
-- `DriverRepresentativeSpeed`: tối đa một vote/driver/window; phase đầu chọn latest completed valid visit, visit dở bị loại chứ không gán speed `0`.
-
-Personal-stop/peer consensus và recency weighting phải triển khai sau khi visit detection được kiểm chứng. Phase đầu nên giữ nguyên Tile38/Traffic API contract để giới hạn phạm vi thay đổi.
-
-## 10. Quyết định mở và thứ tự tiếp theo
-
-1. Đo response thật: số segment/transition, multi-segment rate, distance coverage và GPS interval.
-2. Chốt cách phân bổ observed time khi một GPS interval đi qua nhiều segment.
-3. Chốt gap, coverage tolerance, completion rule và event-time grace.
-4. Giải quyết transition qua biên trace/lookahead để không mất hoặc phát trùng.
-5. Thiết kế topic/schema version mới và idempotency trước khi đổi congestion input.
-6. Sau completed-visit speed mới nghiên cứu incomplete visit, personal stop/peer consensus và recency weight.
-7. Tạo ground truth cùng segment/time để đo speed error, confusion matrix, detection delay và flicker.
+## 10. Kiểm chứng và tài liệu chi tiết
 
 Các quyết định vận hành còn mở: commit cadence/checkpoint, soak heap/GC, tải `35k matched/s`, phân bố long-tail, scale partition, legacy Tile38 cleanup và hysteresis quanh ngưỡng.
-
-## 11. Kiểm chứng và tài liệu chi tiết
 
 - Unit/integration Go: `go test ./...`.
 - Map matching: fixture `data/map-matching-cases/` và matcher comparison.

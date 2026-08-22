@@ -16,14 +16,14 @@ altitude, side, delta_time, distance
 
 | Bước | Quy tắc |
 |---|---|
-| Bắt buộc | `driver_id`, `lat`/`lng` đúng miền, `horizontal_acc` không âm, `status` |
-| Lọc trước Kafka | Chỉ record không đủ trường bắt buộc hoặc không có vehicle type hỗ trợ; `horizontal_acc >= 20m` vẫn được publish để map matching |
+| Bắt buộc | `driver_id`, `lat`/`lng` đúng miền, `horizontal_acc`, `status` |
+| Lọc trước Kafka | Vehicle type không hỗ trợ; `status=OFFLINE`; với `IN TRIP`: `horizontal_acc <0` hoặc `>20m`, `vertical_acc >30m`, `speed_acc >5m/s` |
 | Speed | `<0` hoặc `>120 km/h (33,33 m/s)` chuyển thành `null`; `speed=0` được giữ |
-| Congestion eligibility | Cần `IN TRIP`, speed hợp lệ, `horizontal_acc <20m`, có `speed_acc` và `speed_acc <=5m/s` |
+| Congestion eligibility | Cần `IN TRIP`, speed hợp lệ, `horizontal_acc <20m`, có `speed_acc`; record vượt ngưỡng accuracy đã bị lọc trước Kafka |
 | Field phụ | Sentinel (`bearing_acc=-1`, `speed_acc=-1`, v.v.) chuyển thành `null`/ghi `quality_flags`, không reject cả record |
 | Chuẩn hóa vehicle_type | `car`, `car_sharing`, `partner`, `truck`, `bus` → `car`; `bike`, `motorbike`, `motorcycle`, `scooter` → `bike` |
 | Thời gian | `time` + `t_timestamp` ghép thành `recorded_at` (UTC, nguồn là giờ Việt Nam) |
-| `status` | Chỉ `IN TRIP` được dùng cho congestion; `ONLINE`/`OFFLINE` vẫn có thể lưu nhưng không tham gia tính toán |
+| `status` | `OFFLINE` bị lọc; `ONLINE` luôn được giữ như lifecycle control nhưng không map matching; chỉ `IN TRIP` hợp lệ được dùng làm location/speed observation |
 
 ## Output
 
@@ -31,7 +31,7 @@ altitude, side, delta_time, distance
 
 Response HTTP: `received`, `published`, `rejected`, `publish_failed`. HTTP `202` chỉ xác nhận batch hợp lệ đã vào Kafka, **không** xác nhận đã có kết quả congestion.
 
-`filtered_horizontal_accuracy` được giữ trong response/metrics để tương thích nhưng runtime mới không lọc record chỉ vì `horizontal_acc`; counter này mặc định bằng `0`.
+`filtered_horizontal_accuracy` đếm record bị lọc vì `horizontal_acc >20m`.
 
 ## Số liệu audit thật (từ `fake_gps.csv` + part 2, xem `docs/congestion.md` mục 15)
 

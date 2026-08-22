@@ -8,10 +8,11 @@ import (
 
 func float64Pointer(value float64) *float64 { return &value }
 
-func TestProcessCSVKeepsHighHorizontalAccuracyForMatchingButNotCongestion(t *testing.T) {
+func TestProcessCSVFiltersHorizontalAccuracyAboveLimit(t *testing.T) {
 	input := csvInput(
 		"driver-accepted,04:10.0,21.0285,105.8542,90,1,19.999,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,1723266240,10,,,",
-		"driver-filtered,04:11.0,21.0285,105.8542,90,1,20,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,1723266241,10,,,",
+		"driver-boundary,04:11.0,21.0285,105.8542,90,1,20,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,1723266241,10,,,",
+		"driver-filtered,04:12.0,21.0285,105.8542,90,1,20.001,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,1723266242,10,,,",
 	)
 	var accepted []CanonicalEvent
 	stats, inputError := ProcessCSV(strings.NewReader(input), func(event CanonicalEvent) {
@@ -20,7 +21,7 @@ func TestProcessCSVKeepsHighHorizontalAccuracyForMatchingButNotCongestion(t *tes
 	if inputError != nil {
 		t.Fatalf("ProcessCSV returned input error: %v", inputError)
 	}
-	if stats != (CSVStats{Received: 2}) || len(accepted) != 2 {
+	if stats != (CSVStats{Received: 3, Filtered: 1, FilteredHorizontalAccuracy: 1}) || len(accepted) != 2 {
 		t.Fatalf("stats=%+v accepted=%d", stats, len(accepted))
 	}
 	if !accepted[0].MatchingCandidate || !accepted[0].SpeedObservationCandidate {
@@ -28,6 +29,46 @@ func TestProcessCSVKeepsHighHorizontalAccuracyForMatchingButNotCongestion(t *tes
 	}
 	if !accepted[1].MatchingCandidate || accepted[1].SpeedObservationCandidate {
 		t.Fatalf("horizontal_acc=20 should match but not enter congestion: %+v", accepted[1])
+	}
+}
+
+func TestProcessCSVFiltersOfflineAndLowQualityRecords(t *testing.T) {
+	input := csvInput(
+		"driver-online,04:10.0,21.0285,105.8542,90,1,50,8,100,5,100,ONLINE,bike,8/10/2026 12:04,,10,,,",
+		"driver-offline,04:11.0,21.0285,105.8542,90,1,10,8,1,5,2,OFFLINE,bike,8/10/2026 12:04,,10,,,",
+		"driver-vertical-boundary,04:12.0,21.0285,105.8542,90,1,10,8,1,5,30,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+		"driver-vertical-filtered,04:13.0,21.0285,105.8542,90,1,10,8,1,5,30.001,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+		"driver-speed-accuracy-filtered,04:14.0,21.0285,105.8542,90,1,10,8,5.001,5,2,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+	)
+	var accepted []CanonicalEvent
+	stats, inputError := ProcessCSV(strings.NewReader(input), func(event CanonicalEvent) {
+		accepted = append(accepted, event)
+	})
+	if inputError != nil || stats != (CSVStats{Received: 5, Filtered: 3}) || len(accepted) != 2 {
+		t.Fatalf("inputError=%v stats=%+v accepted=%d", inputError, stats, len(accepted))
+	}
+	if accepted[0].Status != "ONLINE" || accepted[0].MatchingCandidate || !accepted[0].LifecycleControl || accepted[0].SpeedObservationCandidate {
+		t.Fatalf("ONLINE should be retained only as a non-speed event: %+v", accepted[0])
+	}
+	if accepted[1].VerticalAcc == nil || *accepted[1].VerticalAcc != 30 || !accepted[1].SpeedObservationCandidate {
+		t.Fatalf("vertical_acc=30 should remain eligible: %+v", accepted[1])
+	}
+}
+
+func TestProcessCSVNormalizesNegativeOptionalAccuracyAndFiltersNegativeHorizontalAccuracy(t *testing.T) {
+	input := csvInput(
+		"driver-null-optional,04:10.0,21.0285,105.8542,90,1,10,8,-2,5,-3,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+		"driver-negative-horizontal,04:11.0,21.0285,105.8542,90,1,-2,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+	)
+	var accepted []CanonicalEvent
+	stats, inputError := ProcessCSV(strings.NewReader(input), func(event CanonicalEvent) {
+		accepted = append(accepted, event)
+	})
+	if inputError != nil || stats != (CSVStats{Received: 2, Filtered: 1}) || len(accepted) != 1 {
+		t.Fatalf("inputError=%v stats=%+v accepted=%d", inputError, stats, len(accepted))
+	}
+	if accepted[0].SpeedAcc != nil || accepted[0].VerticalAcc != nil || accepted[0].SpeedObservationCandidate {
+		t.Fatalf("negative optional accuracy should become null: %+v", accepted[0])
 	}
 }
 
@@ -87,7 +128,7 @@ func TestProcessCSVAppliesSpeedAndAccuracyBoundaries(t *testing.T) {
 	stats, inputError := ProcessCSV(strings.NewReader(input), func(event CanonicalEvent) {
 		accepted = append(accepted, event)
 	})
-	if inputError != nil || stats != (CSVStats{Received: 4}) || len(accepted) != 4 {
+	if inputError != nil || stats != (CSVStats{Received: 4, Filtered: 1}) || len(accepted) != 3 {
 		t.Fatalf("inputError=%v stats=%+v accepted=%d", inputError, stats, len(accepted))
 	}
 	if accepted[0].Speed == nil || !accepted[0].SpeedObservationCandidate {
@@ -97,11 +138,8 @@ func TestProcessCSVAppliesSpeedAndAccuracyBoundaries(t *testing.T) {
 		!slices.Contains(accepted[1].QualityFlags, "invalid_speed") {
 		t.Fatalf("speed above 120km/h should be null: %+v", accepted[1])
 	}
-	if accepted[2].SpeedAcc == nil || *accepted[2].SpeedAcc != 5.001 || accepted[2].SpeedObservationCandidate {
-		t.Fatalf("speed_acc above 5m/s should be kept for matching audit but excluded from congestion: %+v", accepted[2])
-	}
-	if accepted[3].SpeedAcc != nil || accepted[3].SpeedObservationCandidate {
-		t.Fatalf("missing speed accuracy should exclude congestion: %+v", accepted[3])
+	if accepted[2].SpeedAcc != nil || accepted[2].SpeedObservationCandidate {
+		t.Fatalf("missing speed accuracy should exclude congestion: %+v", accepted[2])
 	}
 }
 
@@ -157,6 +195,28 @@ func TestProcessCSVSkipsMalformedRowAndContinues(t *testing.T) {
 	stats, inputError := ProcessCSV(strings.NewReader(input), func(CanonicalEvent) { accepted++ })
 	if inputError != nil || stats != (CSVStats{Received: 2, Rejected: 1}) || accepted != 1 {
 		t.Fatalf("inputError=%v stats=%+v accepted=%d", inputError, stats, accepted)
+	}
+}
+
+func TestProcessCSVWithDecisionsExplainsAcceptedFilteredAndRejectedRows(t *testing.T) {
+	input := csvInput(
+		"driver-ok,04:10.0,21.0285,105.8542,90,1,10,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+		"driver-filtered,04:11.0,21.0285,105.8542,90,1,25,8,1,5,2,IN TRIP,bike,8/10/2026 12:04,,10,,,",
+		"broken,row",
+	)
+	var decisions []CSVDecision
+	stats, inputError := ProcessCSVWithDecisions(
+		strings.NewReader(input),
+		func(CanonicalEvent) {},
+		func(decision CSVDecision) { decisions = append(decisions, decision) },
+	)
+	if inputError != nil || stats != (CSVStats{Received: 3, Rejected: 1, Filtered: 1, FilteredHorizontalAccuracy: 1}) {
+		t.Fatalf("inputError=%v stats=%+v", inputError, stats)
+	}
+	if len(decisions) != 3 || decisions[0].Decision != "accepted" || decisions[0].Row != 2 ||
+		decisions[1].Decision != "filtered" || decisions[1].Reason != "horizontal_accuracy_above_20m" ||
+		decisions[2].Decision != "rejected" || decisions[2].Event != nil {
+		t.Fatalf("unexpected decisions: %#v", decisions)
 	}
 }
 

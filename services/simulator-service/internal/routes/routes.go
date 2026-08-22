@@ -18,6 +18,7 @@ type Coordinate [2]float64
 
 type Template struct {
 	ID             string       `json:"id"`
+	City           string       `json:"city,omitempty"`
 	VehicleType    string       `json:"vehicle_type"`
 	DistanceM      float64      `json:"distance_m"`
 	DurationMS     int64        `json:"duration_ms"`
@@ -36,23 +37,33 @@ type Provider struct {
 	httpClient *http.Client
 
 	mu    sync.Mutex
-	cache *Pool
+	cache map[string]*Pool
 }
 
-type hanoiAnchor struct {
+type cityAnchor struct {
 	name           string
 	latitude       float64
 	longitude      float64
 	rushHourWeight float64
 }
 
-var hanoiAnchors = []hanoiAnchor{
-	{name: "cua-nam", latitude: 21.0282, longitude: 105.8435, rushHourWeight: 5},
-	{name: "ba-dinh", latitude: 21.0368, longitude: 105.8342, rushHourWeight: 2},
-	{name: "hai-ba-trung", latitude: 21.0195, longitude: 105.8525, rushHourWeight: 4},
-	{name: "dong-da", latitude: 21.0195, longitude: 105.8168, rushHourWeight: 5},
-	{name: "long-bien", latitude: 21.0435, longitude: 105.8750, rushHourWeight: 3},
-	{name: "cau-giay", latitude: 21.0360, longitude: 105.8075, rushHourWeight: 6},
+var cityAnchors = map[string][]cityAnchor{
+	"hanoi": {
+		{name: "nga-tu-so", latitude: 21.0026, longitude: 105.8195, rushHourWeight: 6},
+		{name: "cau-giay", latitude: 21.0360, longitude: 105.8075, rushHourWeight: 5},
+		{name: "cau-chuong-duong", latitude: 21.0392, longitude: 105.8607, rushHourWeight: 5},
+		{name: "tran-duy-hung", latitude: 21.0079, longitude: 105.7993, rushHourWeight: 4},
+		{name: "cua-nam", latitude: 21.0282, longitude: 105.8435, rushHourWeight: 3},
+		{name: "ho-tay", latitude: 21.0580, longitude: 105.8180, rushHourWeight: 1},
+	},
+	"hochiminh": {
+		{name: "hang-xanh", latitude: 10.8014, longitude: 106.7110, rushHourWeight: 6},
+		{name: "an-suong", latitude: 10.8387, longitude: 106.6145, rushHourWeight: 6},
+		{name: "cau-sai-gon", latitude: 10.7980, longitude: 106.7260, rushHourWeight: 5},
+		{name: "cong-hoa", latitude: 10.8010, longitude: 106.6530, rushHourWeight: 5},
+		{name: "nga-sau-phu-dong", latitude: 10.7713, longitude: 106.6923, rushHourWeight: 3},
+		{name: "cau-phu-my", latitude: 10.7468, longitude: 106.7318, rushHourWeight: 1},
+	},
 }
 
 func NewProvider(baseURLs []string, timeout time.Duration) (*Provider, error) {
@@ -77,19 +88,28 @@ func NewProvider(baseURLs []string, timeout time.Duration) (*Provider, error) {
 	return &Provider{
 		baseURLs:   cleaned,
 		httpClient: &http.Client{Timeout: timeout},
+		cache:      make(map[string]*Pool),
 	}, nil
 }
 
 func (provider *Provider) Hanoi(ctx context.Context, routesPerVehicle int) (Pool, error) {
+	return provider.City(ctx, "hanoi", routesPerVehicle)
+}
+
+func (provider *Provider) City(ctx context.Context, city string, routesPerVehicle int) (Pool, error) {
 	if routesPerVehicle < 1 || routesPerVehicle > 100 {
 		return Pool{}, errors.New("routes per vehicle must be from 1 to 100")
+	}
+	anchors, ok := cityAnchors[city]
+	if !ok {
+		return Pool{}, errors.New("city must be hanoi or hochiminh")
 	}
 
 	provider.mu.Lock()
 	defer provider.mu.Unlock()
-	if provider.cache != nil && countVehicle(provider.cache.Routes, "car") >= routesPerVehicle &&
-		countVehicle(provider.cache.Routes, "bike") >= routesPerVehicle {
-		return clonePool(*provider.cache, routesPerVehicle), nil
+	if cached := provider.cache[city]; cached != nil && countVehicle(cached.Routes, "car") >= routesPerVehicle &&
+		countVehicle(cached.Routes, "bike") >= routesPerVehicle {
+		return clonePool(*cached, routesPerVehicle), nil
 	}
 
 	routes := make([]Template, 0, routesPerVehicle*2)
@@ -102,12 +122,12 @@ func (provider *Provider) Hanoi(ctx context.Context, routesPerVehicle int) (Pool
 	}
 	for _, profile := range profiles {
 		for index := 0; index < routesPerVehicle; index++ {
-			anchor := hanoiAnchors[index%len(hanoiAnchors)]
+			anchor := anchors[index%len(anchors)]
 			distanceM := 3500 + index%6*900
 			seed := 10_000*index + 97*len(routes) + 42
 			route, err := provider.fetchRoundTrip(
 				ctx, provider.baseURLs[len(routes)%len(provider.baseURLs)], profile.profile,
-				profile.vehicleType, anchor, distanceM, seed, index,
+				city, profile.vehicleType, anchor, distanceM, seed, index,
 			)
 			if err != nil {
 				return Pool{}, err
@@ -116,8 +136,8 @@ func (provider *Provider) Hanoi(ctx context.Context, routesPerVehicle int) (Pool
 		}
 	}
 
-	pool := Pool{City: "hanoi", Generated: time.Now().UTC(), Routes: routes}
-	provider.cache = &pool
+	pool := Pool{City: city, Generated: time.Now().UTC(), Routes: routes}
+	provider.cache[city] = &pool
 	return clonePool(pool, routesPerVehicle), nil
 }
 
@@ -125,8 +145,9 @@ func (provider *Provider) fetchRoundTrip(
 	ctx context.Context,
 	baseURL string,
 	profile string,
+	city string,
 	vehicleType string,
-	anchor hanoiAnchor,
+	anchor cityAnchor,
 	distanceM int,
 	seed int,
 	index int,
@@ -180,7 +201,8 @@ func (provider *Provider) fetchRoundTrip(
 	}
 
 	return Template{
-		ID:             fmt.Sprintf("hanoi-%s-%s-%03d", vehicleType, anchor.name, index),
+		ID:             fmt.Sprintf("%s-%s-%s-%03d", city, vehicleType, anchor.name, index),
+		City:           city,
 		VehicleType:    vehicleType,
 		DistanceM:      path.Distance,
 		DurationMS:     path.Time,

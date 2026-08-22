@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -113,6 +114,42 @@ func TestGraphHopperMapMatchRejectsSinglePoint(t *testing.T) {
 
 	if response.Code != http.StatusBadRequest || len(matcher.trace.Points) != 0 {
 		t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestInputFilterPreviewUsesCanonicalRulesWithoutPublishing(t *testing.T) {
+	handler := NewHandler(Config{})
+	csv, err := os.ReadFile("../../../../data/gps-fake/demo_hard_bridge_filter.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/ui/input-filter/preview", strings.NewReader(string(csv)))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+	}
+	var result InputFilterPreviewResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Stats.Received != 10 || result.Stats.Accepted != 3 || result.Stats.MatchingCandidates != 2 ||
+		result.Stats.LifecycleControls != 1 || result.Stats.Filtered != 6 || result.Stats.Rejected != 1 ||
+		result.Stats.FilteredHorizontalAccuracy != 2 {
+		t.Fatalf("unexpected stats: %+v", result.Stats)
+	}
+	if len(result.Decisions) != 10 || result.Decisions[0].Reason != "matching_candidate" ||
+		result.Decisions[1].Reason != "lifecycle_control" ||
+		result.Decisions[2].Reason != "horizontal_accuracy_above_20m" ||
+		result.Decisions[3].Reason != "status_not_in_trip" ||
+		result.Decisions[4].Reason != "horizontal_accuracy_above_20m" ||
+		result.Decisions[5].Reason != "speed_accuracy_above_5mps" ||
+		result.Decisions[6].Reason != "vertical_accuracy_above_30m" ||
+		result.Decisions[8].Reason != "unknown_vehicle_type" ||
+		result.Decisions[9].Decision != "rejected" {
+		t.Fatalf("unexpected decisions: %+v", result.Decisions)
 	}
 }
 

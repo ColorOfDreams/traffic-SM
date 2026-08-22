@@ -31,12 +31,15 @@ type CanonicalEvent struct {
 	Distance                  *float64  `json:"distance"`
 	RecordedAt                time.Time `json:"recorded_at"`
 	MatchingCandidate         bool      `json:"matching_candidate"`
+	LifecycleControl          bool      `json:"lifecycle_control"`
 	SpeedObservationCandidate bool      `json:"speed_observation_candidate"`
 	QualityFlags              []string  `json:"quality_flags"`
 }
 ```
 
-Quy tắc chất lượng: `horizontal_acc >=20m` vẫn đi Kafka/map matching nhưng `speed_observation_candidate=false`; speed ngoài `0–120 km/h` thành `null`; congestion còn yêu cầu `speed_acc <=5m/s`. `speed=0` được giữ, `status` chỉ `IN TRIP` được dùng cho congestion và `vehicle_type` được quy về `car`/`bike`.
+Quy tắc chất lượng: `IN TRIP` có `horizontal_acc >20m`, `vertical_acc >30m` hoặc `speed_acc >5m/s` bị lọc khỏi luồng location; `status=OFFLINE` bị lọc hoàn toàn. `horizontal_acc=20m` vẫn đi map matching nhưng có `speed_observation_candidate=false`. Speed ngoài `0–120 km/h` thành `null`; `speed=0` được giữ. Giá trị âm ở field accuracy tùy chọn thành `null`; `horizontal_acc` âm không thể map matching. `ONLINE` được publish với `lifecycle_control=true`, `matching_candidate=false` kể cả khi accuracy thấp; chỉ `IN TRIP` được dùng cho GraphHopper/congestion. `vehicle_type` được quy về `car`/`bike`.
+
+`DriverTripGateState` được ghi vào compacted topic `driver.trip-gate.v1`, key `driver_id`. State gồm phase `ONLINE|PENDING_START|ACTIVE`, trip/timestamp và source topic-partition-offset để event replay không áp dụng state cũ.
 
 `Trace` — đơn vị buffer theo driver trước khi gửi GraphHopper:
 
@@ -81,7 +84,7 @@ type MatchedObservation struct {
 
 Chi tiết ý nghĩa `match_status` vs `matched`, road class nào có `traffic_eligible=true`: xem `docs/map-matching.md`.
 
-## Logical schema của window đích
+## Logical schema của congestion window
 
 Schema logic nội bộ, không phải Kafka message mới:
 
@@ -89,25 +92,27 @@ Schema logic nội bộ, không phải Kafka message mới:
 CongestionWindowKey {
   graph_version: string
   traversal_key: int64
+  vehicle_type: "car" | "bike"
   window_start: update_time - 5 minutes
   window_end: update_time
 }
 
-DriverVote {
-  driver_id: string
-  vehicle_type: "car" | "bike"
-  median_speed_mps: float64
-  reference_speed_mps: float64
-  ratio: float64 in [0,1]
+WindowAccumulator {
+  started_at: event-time aligned to 5 minutes
+  weighted_ratio_sum: float64
+  total_weight: float64
+  exact_driver_hashes: uint64[20]
+  distinct_driver_hll: uint8[256]
+  observation_bloom: uint64[128]
   sample_count: int >= 1
+  first_source_offset: int64
 }
 
 CongestionMeasurement {
   key: CongestionWindowKey
-  vehicle_type: "car" | "bike"
   status: FREE | MODERATE | SLOW | CONGESTED
-  ratio: float64 in [0,1]
-  score: float64 in [0,1]
+  ratio: time-weighted average in [0,1]
+  score: 1-ratio
   driver_count: int >= 5
   data_sufficient: true
 }

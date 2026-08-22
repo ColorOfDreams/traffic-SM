@@ -62,7 +62,7 @@ function Metric({ label, value, detail }: { label: string; value: string; detail
   )
 }
 
-export function TrafficPerformancePage() {
+export function TrafficPerformancePage({ embedded = false }: { embedded?: boolean }) {
   const [driverCount, setDriverCount] = useState(1_000)
   const [durationSeconds, setDurationSeconds] = useState(90)
   const [requestsPerMinute, setRequestsPerMinute] = useState(30)
@@ -375,8 +375,8 @@ export function TrafficPerformancePage() {
   }
 
   return (
-    <main className="h-dvh overflow-y-auto bg-background">
-      <header className="border-b border-white/10 bg-card/80 backdrop-blur-xl">
+    <main className={`${embedded ? "h-full" : "h-dvh"} overflow-y-auto bg-background`}>
+      {!embedded ? <header className="border-b border-white/10 bg-card/80 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-4 px-5 py-4">
           <div className="flex items-center gap-3">
             <a href="/matching" aria-label="Quay lại trang matching" className="rounded-lg border border-white/10 p-2 text-muted-foreground hover:bg-accent hover:text-foreground">
@@ -391,7 +391,7 @@ export function TrafficPerformancePage() {
             Test collections only
           </span>
         </div>
-      </header>
+      </header> : null}
 
       <div className="mx-auto grid max-w-[1600px] gap-5 p-5 xl:grid-cols-[360px_1fr]">
         <aside className="grid content-start gap-4">

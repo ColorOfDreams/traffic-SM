@@ -7,8 +7,9 @@ Go service chịu trách nhiệm nhận GPS, publish Kafka, map matching, tính 
 ```text
 POST /locations
 → validate CSV → CanonicalEvent → gps.raw.v2
+→ TripGate + driver.trip-gate.v1 (compacted)
 → 8 match workers → GraphHopper → MatchedObservation → gps.matched.v2
-→ 4 congestion workers → rolling lookback 3 phút, update 60 giây → Tile38
+→ 4 congestion workers → event-time accumulator 5 phút, grace 90 giây → Tile38
 ```
 
 ## HTTP API
@@ -44,6 +45,7 @@ Response trả trạng thái tổng và, nếu đã đo được, state con `car
 |---|---|
 | `KAFKA_RAW_TOPIC` | `gps.raw.v2` |
 | `KAFKA_MATCHED_TOPIC` | `gps.matched.v2` |
+| `KAFKA_TRIP_GATE_TOPIC` | `driver.trip-gate.v1` |
 | `MATCH_COUNT` | `8` |
 | `CONGESTION_COUNT` | `4` |
 | `TRACE_FLUSH_INTERVAL` | `30s` |
@@ -51,8 +53,8 @@ Response trả trạng thái tổng và, nếu đã đo được, state con `car
 | `TRACE_MAX_POINT_GAP` | `20s` |
 | `DRIVER_INACTIVITY_TIMEOUT` | `2m` |
 | `GRAPHHOPPER_GPS_ACCURACY` | `10` |
-| `CONGESTION_WINDOW` | `3m` |
-| `CONGESTION_UPDATE_INTERVAL` | `60s` |
+| `CONGESTION_WINDOW` | `5m` |
+| `CONGESTION_UPDATE_INTERVAL` | `5m` |
 | `ENABLE_DEMO_CONTROLS` | `false`; `docker-compose.perf.yml` bật `true` cho demo |
 | `MATCHER_KIND` | `graphhopper` |
 
@@ -68,4 +70,4 @@ Base Compose dùng `_prod`; performance override dùng collection test. Congesti
 go test ./internal/location ./internal/graphhopper ./internal/tile38 ./internal/ui
 ```
 
-Các test cần chứng minh thêm ngoài exit code: median, boundary ratio `0.2/0.5/0.7`, minimum driver, car/bike critical state, access và Tile38 fields.
+Các test cần chứng minh thêm ngoài exit code: event-time/time-weighted average, grace 90 giây, safe Kafka offset, severity không đổi theo driver count, boundary score `0.3/0.5/0.8`, minimum driver, car/bike critical state, access và Tile38 fields.

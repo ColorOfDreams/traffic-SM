@@ -8,6 +8,7 @@ import {
   LoaderCircle,
   Play,
   Radio,
+  Zap,
 } from "lucide-react"
 
 import { MapCanvas } from "@/components/map-canvas"
@@ -18,6 +19,7 @@ import {
   type E2EStage,
   type E2EStageStatus,
 } from "@/data/e2e-test"
+import { flushCongestionNow } from "@/data/traffic-performance"
 
 const STATUS_LABELS: Record<E2EStageStatus, string> = {
   waiting: "Đang chờ",
@@ -193,14 +195,6 @@ function runTrafficRefreshToken(run: E2ERun) {
 }
 
 function TestTrafficMap({ run, city }: { run: E2ERun; city: "hanoi" | "hochiminh" }) {
-  if (city !== "hanoi") {
-    return (
-      <article className="rounded-xl border border-white/10 bg-card p-4 text-sm text-muted-foreground">
-        Bản đồ test hiện chỉ có PMTiles Hà Nội. Pipeline TP. Hồ Chí Minh vẫn được theo dõi ở các stage bên dưới.
-      </article>
-    )
-  }
-
   return (
     <article className="rounded-xl border border-white/10 bg-card p-4 shadow-lg shadow-black/10">
       <div>
@@ -225,9 +219,10 @@ function TestTrafficMap({ run, city }: { run: E2ERun; city: "hanoi" | "hochiminh
 
 type E2ETestPageProps = {
   showTrafficMap?: boolean
+  embedded?: boolean
 }
 
-export function E2ETestPage({ showTrafficMap = false }: E2ETestPageProps) {
+export function E2ETestPage({ showTrafficMap = false, embedded = false }: E2ETestPageProps) {
   const [file, setFile] = useState<File | null>(null)
   const [driverCount, setDriverCount] = useState(5)
   const [city, setCity] = useState<"hanoi" | "hochiminh">("hanoi")
@@ -235,6 +230,8 @@ export function E2ETestPage({ showTrafficMap = false }: E2ETestPageProps) {
   const [run, setRun] = useState<E2ERun | null>(null)
   const [runCity, setRunCity] = useState<"hanoi" | "hochiminh">("hanoi")
   const [submitting, setSubmitting] = useState(false)
+  const [flushing, setFlushing] = useState(false)
+  const [flushMessage, setFlushMessage] = useState("")
   const [error, setError] = useState("")
 
   useEffect(() => {
@@ -279,6 +276,7 @@ export function E2ETestPage({ showTrafficMap = false }: E2ETestPageProps) {
     }
 
     setSubmitting(true)
+    setFlushMessage("")
     setRun(null)
     try {
       const csv = await file.text()
@@ -297,9 +295,25 @@ export function E2ETestPage({ showTrafficMap = false }: E2ETestPageProps) {
     }
   }
 
+  async function handleFlush() {
+    setFlushing(true)
+    setError("")
+    setFlushMessage("")
+    try {
+      await flushCongestionNow()
+      setFlushMessage("Đã yêu cầu đóng accumulator và xuất bản congestion. Manager đang tiếp tục theo dõi Tile38.")
+    } catch (flushError) {
+      setError(flushError instanceof Error ? flushError.message : "Không tính được congestion ngay")
+    } finally {
+      setFlushing(false)
+    }
+  }
+
+  const matchedReady = run?.stages.some((stage) => stage.key === "kafka_matched" && stage.status === "complete") === true
+
   return (
-    <main className="h-dvh overflow-y-auto bg-background">
-      <header className="border-b border-white/10 bg-card/70 backdrop-blur-xl">
+    <main className={`${embedded ? "h-full" : "h-dvh"} overflow-y-auto bg-background`}>
+      {!embedded ? <header className="border-b border-white/10 bg-card/70 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4">
           <div className="flex items-center gap-3">
             <a href="/matching" aria-label="Quay lại trang matching" className="rounded-lg border border-white/10 p-2 text-muted-foreground hover:bg-accent hover:text-foreground">
@@ -322,7 +336,7 @@ export function E2ETestPage({ showTrafficMap = false }: E2ETestPageProps) {
             </div>
           ) : null}
         </div>
-      </header>
+      </header> : null}
 
       <div className="mx-auto grid max-w-7xl gap-8 px-5 py-8 lg:grid-cols-[320px_1fr]">
         <aside>
@@ -366,6 +380,20 @@ export function E2ETestPage({ showTrafficMap = false }: E2ETestPageProps) {
               {submitting ? <LoaderCircle className="animate-spin" size={18} /> : <Play size={18} />}
               {submitting ? "Đang gửi CSV..." : run?.status === "running" ? "Pipeline đang chạy" : "Chạy end-to-end"}
             </button>
+
+            {showTrafficMap && run?.status === "running" ? (
+              <button
+                type="button"
+                disabled={!matchedReady || flushing}
+                onClick={() => void handleFlush()}
+                className="flex items-center justify-center gap-2 rounded-xl border border-amber-300/25 bg-amber-300/10 px-4 py-3 text-sm font-semibold text-amber-200 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {flushing ? <LoaderCircle className="animate-spin" size={17} /> : <Zap size={17} />}
+                {flushing ? "Đang tính congestion..." : matchedReady ? "Tính congestion ngay" : "Chờ map matching hoàn thành"}
+              </button>
+            ) : null}
+
+            {flushMessage ? <p role="status" className="rounded-lg border border-primary/20 bg-primary/10 px-3 py-2 text-xs leading-5 text-primary">{flushMessage}</p> : null}
           </form>
         </aside>
 

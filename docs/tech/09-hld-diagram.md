@@ -1,20 +1,22 @@
 # HLD diagrams
 
+Ngày cập nhật: 17/08/2026.
+
 ## 1. System context
 
 ```mermaid
 flowchart LR
     GPS[GPS devices / simulator] --> LS[location-service]
-    LS --> GH[GraphHopper replicas]
     LS <--> K[(Kafka)]
+    LS <--> GH[GraphHopper x2]
     LS --> T[(Tile38)]
-    UI[Map UI] --> LS
-    LS -. congestion signal .-> RT[External routing / ETA]
+    UI[Map / performance UI] --> LS
+    T -. traffic snapshot .-> RT[External routing / ETA]
 
-    subgraph Scope[Traffic-system responsibility]
+    subgraph Scope[Traffic-system]
         LS
-        GH
         K
+        GH
         T
         UI
     end
@@ -23,52 +25,90 @@ flowchart LR
     classDef external stroke-dasharray: 5 5
 ```
 
+Routing/ETA chỉ là consumer ngoài phạm vi; hệ thống này tạo traffic snapshot nhưng không quyết định reroute.
+
 ## 2. Container/component view
 
 ```mermaid
 flowchart TB
-    API[HTTP ingestion /locations]
-    CAN[Canonical normalization]
-    RAW[(gps.raw.v2)]
-    MATCH[Match workers x8]
+    API[POST /locations]
+    CAN[Canonicalize + quality filter]
+    RAW[(gps.raw.v2 / 8 partitions)]
+    RESTORE[Restore TripGate state]
+    GATE[TripGate per driver]
+    GST[(driver.trip-gate.v1 compacted)]
+    MATCH[Trace matcher x8 / 30s]
     GH[GraphHopper x2]
-    MAT[(gps.matched.v2)]
+    MAT[(gps.matched.v2 / 8 partitions)]
     CONG[Congestion workers x4]
-    WIN[Rolling 5-minute lookback]
-    FB[1-minute fallback scheduler]
+    MICRO[5m event-time accumulator + exact/HLL + Bloom]
+    WINDOW[Rolling 5m / publish 5m]
+    FB[Fallback scheduler 1m]
     TILE[(Tile38 edge collections)]
     TRAFFIC[Traffic API]
     UI[MapLibre UI]
-    ROUTING[External routing / ETA]
 
-    API --> CAN --> RAW --> MATCH
+    API --> CAN --> RAW
+    GST --> RESTORE --> GATE
+    RAW --> GATE
+    GATE --> GST
+    GATE --> MATCH
     MATCH <--> GH
-    MATCH --> MAT --> CONG --> WIN
-    WIN -->|5m sufficient measurement| TILE
+    MATCH --> MAT --> CONG --> MICRO --> WINDOW
+    WINDOW -->|sufficient snapshot| TILE
     CONG --> FB -->|6m then 3m/step| TILE
     TILE --> TRAFFIC --> UI
-    TILE --> ROUTING
 ```
 
-## 3. Congestion aggregation view
+## 3. TripGate view
+
+```mermaid
+stateDiagram-v2
+    [*] --> ONLINE
+    ONLINE --> PENDING_START: first IN TRIP
+    PENDING_START --> ACTIVE: 2 speeds >=2m/s
+    PENDING_START --> ACTIVE: displacement >=10m
+    PENDING_START --> ACTIVE: timeout 30s
+    PENDING_START --> ONLINE: ONLINE / drop start dwell
+    ACTIVE --> ACTIVE: movement / emit
+    ACTIVE --> ACTIVE: stop <=60s / buffer
+    ACTIVE --> ACTIVE: movement resumes / release buffer
+    ACTIVE --> ONLINE: ONLINE / drop end dwell, close trace
+```
+
+State bền vững nằm trong Kafka compacted topic; pending GPS buffer vẫn nằm trong RAM.
+
+## 4. Congestion aggregation view
 
 ```mermaid
 flowchart TD
-    OBS[MatchedObservation] --> VALID{Valid and eligible?}
+    OBS[MatchedObservation] --> VALID{Eligible and valid?}
     VALID -- no --> DROP[Drop + metric]
-    VALID -- yes --> DEDUP[Deduplicate segment/type/driver/time]
-    DEDUP --> BUCKET[Accumulate in RAM]
-    TICK[Every 5 minutes] --> PRUNE[Remove recorded_at older than now-5m]
-    BUCKET --> PRUNE --> DRIVER[Median speed per driver]
-    DRIVER --> RATIO[Normalize by vehicle reference speed]
-    RATIO --> SPLIT[Independent car / bike branches]
-    SPLIT --> COUNT{This type has >= 5 drivers?}
-    COUNT -- no --> INSUFF[data_sufficient=0]
-    INSUFF --> FALLBACK[Fallback from last sufficient time]
-    COUNT -- yes --> MEDIAN[Median same-type driver ratios]
-    MEDIAN --> CLASSIFY[Direct classification]
-    CLASSIFY --> WRITE[Tile38 snapshot update]
+    VALID -- yes --> RATIO[ratio = clamp speed/reference]
+    RATIO --> DEDUP{Bloom seen driver+time?}
+    DEDUP -- yes --> DUP[Skip probable duplicate]
+    DEDUP -- no --> ACC[Update ratio sum, driver exact/HLL, sample count]
+    TICK[Window end + 90s] --> PRUNE[Select final accumulator]
+    ACC --> PRUNE --> MERGE[Merge accumulators with time weight 1..2]
+    MERGE --> COUNT{Distinct drivers >=5?}
+    COUNT -- no --> FALLBACK[Independent car/bike fallback]
+    COUNT -- yes --> SCORE[Time-weighted average ratio; score = 1-ratio]
+    SCORE --> CLASSIFY[FREE / MODERATE / SLOW / CONGESTED]
+    CLASSIFY --> WRITE[Write Tile38 snapshot]
     FALLBACK --> WRITE
+    WRITE --> OK{Flush successful?}
+    OK -- yes --> COMMIT[Commit highest Kafka offsets]
+    OK -- no --> RETRY[Keep offsets uncommitted]
 ```
 
-Các diagram trên mô tả runtime đã triển khai. Routing/ETA chỉ là consumer; dự án này không thay đổi logic reroute của hệ thống bên ngoài.
+## 5. Data ownership
+
+```mermaid
+flowchart LR
+    RAW[Raw events: Kafka] --> EPHEMERAL[Trace and congestion aggregates: RAM]
+    STATE[Trip lifecycle state: compacted Kafka] --> EPHEMERAL
+    EPHEMERAL --> LATEST[Latest traffic snapshot: Tile38]
+    LATEST --> API[Query API / UI]
+```
+
+Kafka là event/state log, RAM là working state và Tile38 là latest spatial snapshot. Không thành phần nào hiện lưu traffic history dài hạn.

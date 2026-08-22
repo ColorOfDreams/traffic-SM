@@ -34,6 +34,28 @@ func TestEngineCreatesExactStableVehicleMix(t *testing.T) {
 	}
 }
 
+func TestEngineSplitsDriversExactlyAcrossBothCities(t *testing.T) {
+	engine, err := NewEngine(Config{
+		RunID: "both-cities", DriverCount: 2000, BikePercent: 50, TickInterval: 5 * time.Second,
+		Seed: 42, Scenario: ScenarioRushHour,
+	}, dualCityPool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]map[string]int{
+		"hanoi":     {"bike": 0, "car": 0},
+		"hochiminh": {"bike": 0, "car": 0},
+	}
+	for _, driver := range engine.drivers {
+		counts[driver.route.template.City][driver.vehicleType]++
+	}
+	for city, vehicles := range counts {
+		if vehicles["bike"] != 500 || vehicles["car"] != 500 {
+			t.Fatalf("%s counts=%v, want 500 bike and 500 car", city, vehicles)
+		}
+	}
+}
+
 func TestEngineIsDeterministicAndContinuous(t *testing.T) {
 	config := Config{
 		RunID: "same", DriverCount: 20, BikePercent: 50, TickInterval: 5 * time.Second,
@@ -133,8 +155,27 @@ func TestRushHourConcentratesDriversOnWeightedHotspot(t *testing.T) {
 			hotspotDrivers++
 		}
 	}
-	if hotspotDrivers < 900 {
-		t.Fatalf("hotspot drivers=%d, want at least 900", hotspotDrivers)
+	if hotspotDrivers < 700 || hotspotDrivers > 850 {
+		t.Fatalf("hotspot drivers=%d, want a strong but non-exclusive 70-85%% concentration", hotspotDrivers)
+	}
+}
+
+func TestRushHourFactorsCoverAllCongestionBands(t *testing.T) {
+	tests := []struct {
+		weight float64
+		min    float64
+		max    float64
+	}{
+		{weight: 1, min: 0.7, max: 1},
+		{weight: 3, min: 0.5, max: 0.7},
+		{weight: 4, min: 0.2, max: 0.5},
+		{weight: 6, min: 0, max: 0.2},
+	}
+	for _, test := range tests {
+		factor := scenarioFactor(ScenarioRushHour, 30, test.weight)
+		if factor < test.min || factor >= test.max {
+			t.Fatalf("weight %.0f factor=%.3f, want [%.1f, %.1f)", test.weight, factor, test.min, test.max)
+		}
 	}
 }
 
@@ -189,5 +230,18 @@ func weightedRushHourPool() routes.Pool {
 	return routes.Pool{City: "hanoi", Routes: []routes.Template{
 		{ID: "regular-bike", VehicleType: "bike", DistanceM: 4000, DurationMS: 500_000, RushHourWeight: 1, Coordinates: coordinates},
 		{ID: "hotspot-bike", VehicleType: "bike", DistanceM: 4000, DurationMS: 500_000, RushHourWeight: 8, Coordinates: coordinates},
+	}}
+}
+
+func dualCityPool() routes.Pool {
+	hanoi := testPool().Routes
+	hochiminhCoordinates := []routes.Coordinate{
+		{106.70, 10.77}, {106.71, 10.77}, {106.71, 10.78}, {106.70, 10.78}, {106.70, 10.77},
+	}
+	return routes.Pool{City: "all", Routes: []routes.Template{
+		{ID: "hanoi-car", City: "hanoi", VehicleType: "car", DistanceM: 4000, DurationMS: 400_000, RushHourWeight: 3, Coordinates: hanoi[0].Coordinates},
+		{ID: "hanoi-bike", City: "hanoi", VehicleType: "bike", DistanceM: 4000, DurationMS: 500_000, RushHourWeight: 3, Coordinates: hanoi[1].Coordinates},
+		{ID: "hochiminh-car", City: "hochiminh", VehicleType: "car", DistanceM: 4000, DurationMS: 400_000, RushHourWeight: 3, Coordinates: hochiminhCoordinates},
+		{ID: "hochiminh-bike", City: "hochiminh", VehicleType: "bike", DistanceM: 4000, DurationMS: 500_000, RushHourWeight: 3, Coordinates: hochiminhCoordinates},
 	}}
 }

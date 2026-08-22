@@ -1,56 +1,68 @@
-# Architecture decisions và việc còn phải đo
+# Quyết định kiến trúc và việc còn phải đo
 
-Ngày cập nhật: 14/08/2026.
+Ngày cập nhật: 17/08/2026.
 
 ## Đã chốt và đã triển khai
 
-- Producer ưu tiên tín hiệu ổn định vì routing/ETA là consumer bên ngoài phạm vi thay đổi.
-- Worker giữ observation trong 5 phút gần nhất và tính tối đa mỗi 5 phút.
-- Car và bike là hai measurement độc lập, mỗi loại cần ít nhất 5 driver.
-- Mỗi driver đóng góp median speed rồi một normalized ratio; segment dùng median các ratio.
-- Bỏ state machine hai tick và publish trực tiếp kết quả đủ dữ liệu.
-- Fallback độc lập: hạ bậc lần đầu sau 6 phút, sau đó mỗi 3 phút tới `FREE`.
-- Traffic API ngừng đọc field overall/candidate; worker dọn chúng về `0` khi ghi lại edge.
-- Phần chờ commit Kafka chỉ giữ offset mới nhất theo topic-partition để không tăng RAM tuyến tính theo toàn bộ record trong 5 phút.
-- Sample RAM dùng sorted compact slice `{float64 speed, int64 recordedAtUnixNano}`; bỏ timestamp map lồng. A/B 6 triệu observation giảm peak working set `62,69%` mà output không đổi.
+- Tumbling event-time window 5 phút, grace 90 giây, final-only.
+- Car và bike là hai measurement độc lập; mỗi loại cần ít nhất 5 driver phân biệt.
+- Congestion dùng một accumulator cho mỗi segment/type/window với `weighted_ratio_sum` và `total_weight`, driver exact đến 20 rồi HLL 256 register, Bloom filter 8192 bit/4 hash.
+- Observation mới có trọng số thời gian cao hơn, từ gần 1 đến gần 2 theo chính `recorded_at`; kết quả là time-weighted average ratio.
+- Score là `1-ratio`; số driver chỉ quyết định sufficiency với ngưỡng tối thiểu 5.
+- Không còn median/speed slice theo từng driver, `SegmentVisit`, personal-stop hoặc shared-delay trong congestion worker.
+- TripGate xử lý pickup/dropoff có tín hiệu lifecycle trước map matching và lưu phase trong compacted topic `driver.trip-gate.v1`.
+- Dừng trong chuyến được giữ tối đa 60 giây; có chuyển động lại thì phát buffer để bảo toàn đèn đỏ/ùn tắc.
+- Fallback car/bike độc lập: giữ 6 phút, sau đó hạ một bậc mỗi 3 phút đến `FREE`.
+- Offset congestion chỉ commit sau khi Tile38 flush thành công; pending offset chỉ giữ giá trị lớn nhất theo topic-partition.
 
 ## Chưa chốt hoặc chưa được chứng minh
 
-### OD-01 — Độ phủ của ngưỡng 5 driver mỗi loại
+### OD-01 — Coverage của ngưỡng 5 driver
 
-Giả định 15–30 tài xế trên segment đông xe chưa được xác nhận bằng matched production data. Cần replay theo thành phố, road class, loại xe và giờ cao/thấp điểm.
+Chưa có replay production theo thành phố, road class, loại xe và khung giờ. Cần đo tỷ lệ segment đủ dữ liệu, thời gian từ khi bắt đầu window đến khi đủ mẫu và độ lệch giữa car/bike.
 
-### OD-02 — Accuracy của traffic đã tổng hợp
+### OD-02 — Accuracy của score và ngưỡng trạng thái
 
-Cần ground truth cùng segment và thời gian để đo confusion matrix trạng thái, sai số speed/ratio, độ trễ phát hiện và độ ổn định giữa hai lần publish.
+Cần ground truth cùng traversal/time để đo sai số speed/ratio, confusion matrix, detection delay và flicker quanh các ngưỡng `0.30`, `0.50`, `0.80`. Chỉ thêm hysteresis khi dữ liệu cho thấy status rung đáng kể.
 
-### OD-03 — Hysteresis quanh ngưỡng
+### OD-03 — Tác động của phép xấp xỉ
 
-Chưa thêm dead-band. Chỉ xem xét nếu replay cho thấy ratio thường xuyên dao động sát `0.2`, `0.5`, `0.7`.
+Driver count trên 20 dùng HLL và dedup dùng Bloom. Cần benchmark sai số thực tế, false-positive và đối chiếu time-weighted average với phép tính exact theo từng observation.
 
-### OD-04 — Capacity thực tế
+### OD-04 — Nhiều sample từ cùng driver
 
-Direct benchmark đã chứng minh congestion chịu `10.000 matched point/s` trong 10 phút: consume/use đủ 6 triệu, không lỗi flush/Tile38. Nó không chứng minh full pipeline 10k GPS/s vì map matching tạo backlog, và chưa chứng minh `35.000 matched point/s`. Cần benchmark 35k ít nhất hai window và soak 30–60 phút, theo dõi RSS/heap, CPU, GC, latency Tile38 và số segment đủ dữ liệu. Xem [10-performance-and-optimization.md](10-performance-and-optimization.md).
+Một driver có thể đóng góp nhiều sample trong 5 phút, trong khi distinct driver chỉ kiểm tra sufficiency. Cần replay để xác nhận driver có tần suất gửi cao không làm lệch ratio; nếu có, thiết kế cap/per-driver aggregate phải là một thay đổi thuật toán riêng.
 
-### OD-05 — Dọn dữ liệu legacy
+### OD-05 — Capacity hiện tại
 
-Các edge chưa được worker cập nhật có thể còn field overall/candidate cũ trong Tile38. API không đọc các field này; nếu cần xóa vật lý toàn bộ phải chạy migration có dry-run riêng.
+Số đo 6 triệu observation/10 phút và peak working set khoảng 1.411 MiB là artifact của implementation compact slice/median trước đây. Nó không chứng minh capacity của accumulator/HLL/Bloom hiện tại. Cần benchmark lại 10k rồi 35k matched/s, soak 30–60 phút và fixture long-tail.
 
-### OD-06 — Chu kỳ commit Kafka
+Full pipeline trước đây tạo backlog ở map matching/GraphHopper tại 10k GPS/s. Capacity congestion và capacity end-to-end phải được báo cáo riêng.
 
-Consumer hiện commit offset trong flush 5 phút. Run direct consume đủ 6 triệu nhưng còn 30.000 record đã xử lý chưa commit khi process kết thúc. Cần quyết định commit ngắn hơn, state checkpoint hoặc replay/idempotency contract trước khi đổi hành vi.
+### OD-06 — Chu kỳ commit và recovery
 
-### OD-07 — Phân bố tải theo segment
+Matcher và congestion đều dùng safe commit frontier nên crash sẽ replay phần dữ liệu còn nằm trong RAM. TripGate dựng lại state khi raw replay chồng lên checkpoint. Pipeline vẫn chưa transactional exactly-once giữa Kafka, GraphHopper và Tile38; cần kiểm chứng crash/rebalance bằng Kafka thật và định lượng lượng replay tối đa.
 
-Benchmark hiện là dense stress 5.000 segment, 300 driver mỗi loại/segment. Chưa có fixture long-tail trên 222.000 segment hoặc replay production để đo hot/warm/cold coverage và memory theo số quan hệ segment-driver.
+### OD-07 — Dwell không có ONLINE
 
-## Trạng thái triển khai
+TripGate chỉ loại pickup/dropoff chắc chắn khi nhận `ONLINE`. Không được loại chỉ vì nhiều xe đứng và một vài xe chạy, vì đèn đỏ cho phép rẽ có cùng hình thái. Nếu cần cải thiện, phải đánh giá tín hiệu map/POI/light phase hoặc mô hình có ground truth.
 
-| Hạng mục | Runtime hiện tại |
+### OD-08 — Lưu lịch sử traffic
+
+Tile38 chỉ giữ latest snapshot. Nếu routing/analytics cần lịch sử, phải chốt schema, retention, partition key, khả năng replay và storage riêng; không mở rộng Tile38 thành event store.
+
+### OD-09 — Production security
+
+Container đã harden ở mức capability/filesystem, nhưng HTTP API chưa có auth/rate limit rõ ràng. Trước khi expose phải chốt trusted network/API gateway, authentication, authorization và secret management.
+
+## Runtime contract
+
+| Hạng mục | Giá trị hiện tại |
 |---|---|
-| Lookback | Rolling 300s theo `recorded_at` tại thời điểm tính |
-| Nhịp tính/publish | 300s |
-| Ngưỡng | 5 driver độc lập cho car/bike |
-| Ổn định nhãn | Publish trực tiếp, không state machine |
-| Fallback | 6 phút, rồi 3 phút/bậc; scheduler kiểm tra mỗi phút |
-| Compose | `CONGESTION_WINDOW=5m`, `CONGESTION_UPDATE_INTERVAL=5m` |
+| Window / publish | 300s tumbling / final sau grace 90s |
+| Accumulator | một state cho mỗi segment/type/window |
+| Ngưỡng | 5 distinct driver cho từng car/bike |
+| Driver counter | exact `<=20`, HLL khi `>20` |
+| Time weight | gần 1 → gần 2 theo độ mới |
+| Fallback | 6 phút, rồi 3 phút/bậc |
+| Aggregation method | `5m_event_time_weighted_ratio_average` |

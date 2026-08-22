@@ -13,6 +13,135 @@ type matcherStub struct {
 	traces []Trace
 }
 
+type matchKafkaStub struct {
+	commits  [][]*kgo.Record
+	produced []*kgo.Record
+}
+
+func (stub *matchKafkaStub) PollRecords(context.Context, int) kgo.Fetches { return nil }
+func (stub *matchKafkaStub) CommitRecords(_ context.Context, records ...*kgo.Record) error {
+	batch := make([]*kgo.Record, len(records))
+	for index, record := range records {
+		copyRecord := *record
+		batch[index] = &copyRecord
+	}
+	stub.commits = append(stub.commits, batch)
+	return nil
+}
+func (stub *matchKafkaStub) ProduceSync(_ context.Context, records ...*kgo.Record) kgo.ProduceResults {
+	stub.produced = append(stub.produced, records...)
+	return make(kgo.ProduceResults, len(records))
+}
+func (stub *matchKafkaStub) AllowRebalance() {}
+func (stub *matchKafkaStub) Close()          {}
+
+func TestMatcherCommitsOnlyBeforeEarliestBufferedRawOffset(t *testing.T) {
+	client := &matchKafkaStub{}
+	metrics := NewPerformanceMetrics()
+	match := &Match{
+		client: client, metrics: metrics,
+		pendingRaw: make(map[matchTopicPartition]*matchPendingPartition),
+	}
+	for offset := int64(10); offset <= 14; offset++ {
+		match.trackRawRecord(&kgo.Record{Topic: "gps.raw.v2", Partition: 2, Offset: offset})
+	}
+	for _, offset := range []int64{10, 11, 13, 14} {
+		match.resolveEvent(CanonicalEvent{source: rawSource{topic: "gps.raw.v2", partition: 2, offset: offset}})
+	}
+	if err := match.commitResolvedRecords(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commits) != 1 || len(client.commits[0]) != 1 || client.commits[0][0].Offset != 11 {
+		t.Fatalf("commits=%+v, want safe offset 11 before buffered offset 12", client.commits)
+	}
+	match.resolveEvent(CanonicalEvent{source: rawSource{topic: "gps.raw.v2", partition: 2, offset: 12}})
+	if err := match.commitResolvedRecords(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commits) != 2 || client.commits[1][0].Offset != 14 {
+		t.Fatalf("commits=%+v, want final offset 14", client.commits)
+	}
+	if metrics.Snapshot().Match.RawCommitted != 5 {
+		t.Fatalf("raw committed=%d, want 5", metrics.Snapshot().Match.RawCommitted)
+	}
+}
+
+func TestMatcherDoesNotCommitTripGateOrTraceBufferBeforePublish(t *testing.T) {
+	client := &matchKafkaStub{}
+	matcher := &matcherStub{}
+	match := &Match{
+		client: client, matcher: matcher, matchedTopic: "gps.matched.v2", gateStateTopic: "driver.trip-gate.v1",
+		gateStore: NewTripGateStore(), traceFlushInterval: 30 * time.Second, traceLookaheadCount: 0,
+		traceMaxPointGap: 20 * time.Second, tracesByDriver: make(map[string]driverTrace),
+		driverAnchors: make(map[string]driverAnchor), retryInitialBackoff: time.Millisecond,
+		retryMaxBackoff: time.Millisecond, metrics: NewPerformanceMetrics(),
+		pendingRaw: make(map[matchTopicPartition]*matchPendingPartition),
+	}
+	startedAt := time.Unix(4_000, 0).UTC()
+	for index, seconds := range []int{0, 5, 10, 15} {
+		event := gateEvent("driver-1", "IN TRIP", startedAt.Add(time.Duration(seconds)*time.Second), 3, 21, 105+float64(index)*0.00001)
+		if err := processGateMatchEvent(t, match, event, int64(index)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := match.commitResolvedRecords(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commits) != 0 {
+		t.Fatalf("commits=%+v, want no commit while gate/trace points are buffered", client.commits)
+	}
+	final := gateEvent("driver-1", "IN TRIP", startedAt.Add(30*time.Second), 3, 21, 105.00004)
+	if err := processGateMatchEvent(t, match, final, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := match.commitResolvedRecords(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commits) != 1 || client.commits[0][0].Offset != 4 {
+		t.Fatalf("commits=%+v, want offset 4 after matched publish", client.commits)
+	}
+}
+
+func TestMatcherSafeFrontierStopsBeforeDeferredLookahead(t *testing.T) {
+	client := &matchKafkaStub{}
+	matcher := &matcherStub{}
+	match := &Match{
+		client: client, matcher: matcher, matchedTopic: "gps.matched.v2",
+		traceFlushInterval: 30 * time.Second, traceLookaheadCount: 2, traceMaxPointGap: 20 * time.Second,
+		tracesByDriver: make(map[string]driverTrace), driverAnchors: make(map[string]driverAnchor),
+		retryInitialBackoff: time.Millisecond, retryMaxBackoff: time.Millisecond,
+		metrics: NewPerformanceMetrics(), pendingRaw: make(map[matchTopicPartition]*matchPendingPartition),
+	}
+	startedAt := time.Unix(5_000, 0).UTC()
+	for index := range 7 {
+		event := CanonicalEvent{DriverID: "driver-1", RecordedAt: startedAt.Add(time.Duration(index) * 5 * time.Second)}
+		value, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := match.processRecord(context.Background(), &kgo.Record{
+			Topic: "gps.raw.v2", Partition: 0, Offset: int64(index), Key: []byte("driver-1"), Value: value,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := match.commitResolvedRecords(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commits) != 1 || client.commits[0][0].Offset != 4 {
+		t.Fatalf("commits=%+v, want offset 4 before two deferred points", client.commits)
+	}
+	if err := match.flushTerminalDriver(context.Background(), "driver-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := match.commitResolvedRecords(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(client.commits) != 2 || client.commits[1][0].Offset != 6 {
+		t.Fatalf("commits=%+v, want offset 6 after deferred publish", client.commits)
+	}
+}
+
 func (stub *matcherStub) Match(_ context.Context, trace Trace) ([]MatchedObservation, error) {
 	stub.traces = append(stub.traces, trace)
 	observations := make([]MatchedObservation, len(trace.Points))

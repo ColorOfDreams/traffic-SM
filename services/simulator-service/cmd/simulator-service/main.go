@@ -23,9 +23,9 @@ import (
 )
 
 const (
-	maxErrorBytes              = 16 * 1024
-	minRunDurationSeconds      = 15
-	maxRunDurationSeconds      = 300
+	maxErrorBytes         = 16 * 1024
+	minRunDurationSeconds = 15
+	maxRunDurationSeconds = 300
 )
 
 type runInput struct {
@@ -140,7 +140,14 @@ func (c *controller) startRun(w http.ResponseWriter, request *http.Request) {
 
 func expectedPoints(input runInput) int64 {
 	requests := int64(input.RequestsPerMinute) * int64(input.DurationSeconds) / 60
-	return int64(input.DriverCount) * requests
+	return int64(actualDriverCount(input)) * requests
+}
+
+func actualDriverCount(input runInput) int {
+	if input.City == "all" {
+		return input.DriverCount * 2
+	}
+	return input.DriverCount
 }
 
 func normalizeInput(input runRequest) runInput {
@@ -226,8 +233,8 @@ func (c *controller) stopCurrentRun(w http.ResponseWriter, _ *http.Request) {
 }
 
 func validateInput(input runInput) error {
-	if input.City != "hanoi" {
-		return errors.New("city must be hanoi")
+	if input.City != "hanoi" && input.City != "hochiminh" && input.City != "all" {
+		return errors.New("city must be hanoi, hochiminh, or all")
 	}
 	if !oneOf(input.DriverCount, 1000, 5000, 10000, 20000, 40000) {
 		return errors.New("driver_count must be one of 1000, 5000, 10000, 20000, 40000")
@@ -265,16 +272,24 @@ type commandRunner struct {
 }
 
 type routeProvider interface {
-	Hanoi(context.Context, int) (routes.Pool, error)
+	City(context.Context, string, int) (routes.Pool, error)
 }
 
 func (r commandRunner) Run(ctx context.Context, runID string, input runInput, phase func(string)) (json.RawMessage, error) {
 	if err := os.MkdirAll(r.resultDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create result directory: %w", err)
 	}
-	pool, err := r.routeProvider.Hanoi(ctx, r.routesPerVehicle)
-	if err != nil {
-		return nil, fmt.Errorf("prepare Hanoi routes: %w", err)
+	pool := routes.Pool{City: input.City, Generated: time.Now().UTC()}
+	cities := []string{input.City}
+	if input.City == "all" {
+		cities = []string{"hanoi", "hochiminh"}
+	}
+	for _, city := range cities {
+		cityPool, err := r.routeProvider.City(ctx, city, r.routesPerVehicle)
+		if err != nil {
+			return nil, fmt.Errorf("prepare %s routes: %w", city, err)
+		}
+		pool.Routes = append(pool.Routes, cityPool.Routes...)
 	}
 	routePath := filepath.Join(r.resultDir, runID+"-routes.json")
 	if err := writeRoutePool(routePath, pool); err != nil {
@@ -289,7 +304,7 @@ func (r commandRunner) Run(ctx context.Context, runID string, input runInput, ph
 		"--routes", routePath,
 		"--url", r.targetURL,
 		"--run-id", runID,
-		"--drivers", strconv.Itoa(input.DriverCount),
+		"--drivers", strconv.Itoa(actualDriverCount(input)),
 		"--bike-percent", strconv.Itoa(input.BikePercent),
 		"--interval", interval.String(),
 		"--scenario", input.Scenario,

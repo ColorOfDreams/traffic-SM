@@ -117,6 +117,23 @@ func TestExpectedPointsUsesDriverCountRateAndDuration(t *testing.T) {
 	}
 }
 
+func TestExpectedPointsDoublesDriversForAllCities(t *testing.T) {
+	input := runInput{
+		City:              "all",
+		DriverCount:       1000,
+		DurationSeconds:   300,
+		RequestsPerMinute: 30,
+		BikePercent:       50,
+		Scenario:          "rush_hour",
+	}
+	if got := actualDriverCount(input); got != 2000 {
+		t.Fatalf("actualDriverCount()=%d, want 2000", got)
+	}
+	if got := expectedPoints(input); got != 300_000 {
+		t.Fatalf("expectedPoints()=%d, want 300000", got)
+	}
+}
+
 func TestRunAcceptsCustomDemoDurationAndRealisticScenario(t *testing.T) {
 	capturedInput := make(chan runInput, 1)
 	runner := runnerFunc(func(_ context.Context, _ string, input runInput, _ func(string)) (json.RawMessage, error) {
@@ -137,6 +154,52 @@ func TestRunAcceptsCustomDemoDurationAndRealisticScenario(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("runner did not receive custom demo input")
+	}
+}
+
+func TestRunAcceptsHoChiMinh(t *testing.T) {
+	capturedInput := make(chan runInput, 1)
+	runner := runnerFunc(func(_ context.Context, _ string, input runInput, _ func(string)) (json.RawMessage, error) {
+		capturedInput <- input
+		return json.RawMessage(`{"success":1}`), nil
+	})
+	server := newController(runner).routes()
+	body := `{"city":"hochiminh","driver_count":1000,"duration_seconds":60,"requests_per_minute":12,"scenario":"rush_hour"}`
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(body)))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	select {
+	case input := <-capturedInput:
+		if input.City != "hochiminh" {
+			t.Fatalf("city=%q, want hochiminh", input.City)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runner did not receive Ho Chi Minh input")
+	}
+}
+
+func TestRunAcceptsAllCities(t *testing.T) {
+	capturedInput := make(chan runInput, 1)
+	runner := runnerFunc(func(_ context.Context, _ string, input runInput, _ func(string)) (json.RawMessage, error) {
+		capturedInput <- input
+		return json.RawMessage(`{"success":1}`), nil
+	})
+	server := newController(runner).routes()
+	body := `{"city":"all","driver_count":1000,"duration_seconds":60,"requests_per_minute":12,"bike_percent":50,"scenario":"rush_hour"}`
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(body)))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	select {
+	case input := <-capturedInput:
+		if input.City != "all" || actualDriverCount(input) != 2000 {
+			t.Fatalf("input=%+v, want all cities and 2000 actual drivers", input)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runner did not receive all-cities input")
 	}
 }
 

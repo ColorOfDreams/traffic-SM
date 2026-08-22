@@ -22,7 +22,7 @@ sequenceDiagram
     Match->>Matched: produce key=graph_version:traversal_key
 ```
 
-## 2. Congestion rolling lookback 5 phút
+## 2. Congestion event-time window 5 phút
 
 ```mermaid
 sequenceDiagram
@@ -36,22 +36,22 @@ sequenceDiagram
         K->>C: MatchedObservation
         C->>C: validate and deduplicate
         C->>B: group segment/type/driver
-        B->>B: fast append UnixNano; binary-search late event; reject duplicate
+        B->>B: update weighted_ratio_sum, total_weight + distinct-driver HLL
         C->>C: retain latest offset per Kafka partition
     end
-    Note over C,B: Every 5 minutes
-    C->>B: prune recorded_at < now-5m
-    C->>C: median per driver and count vehicle drivers
+    Note over C,B: window_end + grace 90s
+    C->>B: select accumulator của window vừa đủ điều kiện final
+    C->>C: time-weighted average ratio
     loop independently for car and bike
         alt selected type has >= 5 drivers
-            C->>C: median same-type ratios and classify
+            C->>C: score=1-ratio và classify
             C->>T: FSET type-prefixed status, sufficient=1
             T-->>R: latest status for that vehicle type
         else selected type is below 5
             C->>T: type-prefixed sufficient=0; retain/fallback
         end
     end
-    C->>K: commit latest retained offset per partition
+    C->>K: commit safe offset trước accumulator chưa final sớm nhất
 ```
 
 Ghi chú: offset hiện chỉ commit trong flush. Consume counter có thể đã tăng nhưng Kafka group lag vẫn phản ánh phần chưa commit giữa hai boundary; không được diễn giải trực tiếp thành processing backlog.

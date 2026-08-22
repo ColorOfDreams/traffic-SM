@@ -8,6 +8,7 @@ React + Vite + MapLibre UI. Geometry được đọc từ PMTiles trong browser;
 |---|---|
 | `/` | Bản đồ traffic cho người dùng |
 | `/manager` | Graph, traffic chi tiết và map matching thủ công |
+| `/dashboard` | Chuyển sang Grafana Traffic Pipeline tại `localhost:3000` |
 | `/test` | Quan sát từng stage E2E từ CSV tới Tile38 |
 | `/traffic-test` | Chạy fixture và quan sát overlay |
 | `/performance` | Điều khiển simulator full pipeline và đo UI |

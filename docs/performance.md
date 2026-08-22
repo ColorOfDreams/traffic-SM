@@ -1,315 +1,234 @@
-# Performance benchmark
+# Báo cáo performance hệ thống GPS
 
-Tài liệu này là nguồn số liệu performance hiện hành. Kết quả smoke test `1.000 driver / 60 giây` trước đây đã bị thay thế và không được dùng để kết luận capacity cho kiến trúc congestion 5 phút.
+Ngày đo: 05/08/2026
 
-Capacity được đo ở hai ranh giới độc lập:
+## Cách bắn tải
 
-1. Full pipeline: `HTTP → gps.raw → map matching → gps.matched → congestion`. Bài này tìm bottleneck toàn hệ thống.
-2. Direct congestion: generator → `gps.matched.perf.<run-id>` → congestion → Tile38 test. Bài này giả định upstream đã cấp đủ observation hợp lệ và đo riêng congestion.
-
-Không được dùng throughput tới `gps.matched` của bài full pipeline làm tải đầu vào giả định cho congestion. Nếu map matching không theo kịp, congestion chỉ nhận phần dữ liệu upstream tạo được.
-
-## Full pipeline — 10.000 GPS point/s
-
-Trạng thái: **đang chạy, chưa có kết luận pass/fail cuối cùng**.
+- 20.000 tài xế, mỗi tài xế có một GPS point sau 5 giây.
+- Vegeta gửi `12 request/phút`, tương đương một HTTP request mỗi 5 giây.
+- Mỗi request là một file CSV chứa 20.000 GPS point, trung bình khoảng 3,23 MB.
+- Thời gian bắn là 6 phút: 72 request, tổng cộng 1.440.000 GPS point, tương đương khoảng 4.000 point/giây.
+- Sau khi bắn, script chờ 185 giây để congestion flush cửa sổ cuối.
 
 ```text
-run_id              = gps-10000-20260814-082121.856447130
-city                = hanoi
-driver_count        = 10.000
-duration            = 900s (15 phút)
-requests_per_minute = 60
-bike_percent        = 50
-scenario            = normal
-seed                = 42
-target_rate         = 10.000 GPS point/s
-expected_points     = 9.000.000
+Vegeta → POST /locations → Kafka gps.raw.v2 → GraphHopper
+       → Kafka gps.matched.v2 → congestion → Tile38
 ```
 
-Run dùng `10.000` identity gửi mỗi giây. Nó kiểm tra throughput `10.000 point/s`, không mô phỏng cardinality `50.000 driver` gửi mỗi 5 giây.
+HTTP `202` chỉ xác nhận toàn bộ GPS trong request đã được Kafka nhận. Map matching và congestion tiếp tục chạy bất đồng bộ sau response này.
 
-## Snapshot lúc 15:23:47 +07:00
+## Worker và goroutine
 
-Simulator ở `status=running`, `phase=running_load`. Location-service uptime `245.191s`; congestion chưa tới tick 300 giây đầu tiên.
-
-### Pipeline counters
-
-| Stage | Metric | Giá trị |
-|---|---|---:|
-| Ingestion | Requests | 143 |
-| Ingestion | GPS received | 1.430.000 |
-| Ingestion | GPS published | 1.430.000 |
-| Ingestion | GPS rejected/filtered | 0 / 0 |
-| Ingestion | Kafka publish failed | 0 |
-| Ingestion | API latency avg/max | 313,31 / 1.255,89 ms |
-| Match | Raw consumed/committed | 607.333 / 607.333 |
-| Match | Buffered drivers/points | 6.183 / 60.274 |
-| Match | Traces | 18.293 |
-| Match | Observations | 556.123 |
-| Match | Traffic eligible | 446.061 |
-| Match | Requests/Kafka publish failed | 0 / 0 |
-| Match | Latency avg/max | 39,74 / 1.033,08 ms |
-| Congestion | Matched consumed | 547.037 |
-| Congestion | Used | 438.794 |
-| Congestion | Flushes | 0 — chưa tới tick 300s |
-
-Tại snapshot, chênh lệch tích lũy giữa GPS đã publish và raw đã consume là:
+Worker là vai trò xử lý công việc; goroutine là cơ chế nhẹ của Go dùng để chạy worker đồng thời. location-service hiện là một process/container, bên trong có 8 match worker và 4 congestion worker chạy bằng goroutine.
 
 ```text
-1.430.000 - 607.333 = 822.667 event
+1 location-service container
+├── HTTP server
+├── 8 match goroutine
+└── 4 congestion goroutine
 ```
 
-Đây là bằng chứng pipeline matching đang chậm hơn ingress tại thời điểm đo. Chênh lệch counter là proxy của backlog, chưa thay thế phép đo Kafka consumer-group lag chính thức. Phải kiểm tra nó còn tăng hay thu hẹp ở các snapshot tiếp theo.
+Ưu điểm: goroutine nhẹ, dùng ít RAM, khởi động nhanh và worker khác vẫn chạy khi một worker đang chờ I/O. Hạn chế: các worker dùng chung CPU, RAM và process; một match worker retry sẽ giữ partition của nó, còn lỗi permanent hiện có thể làm toàn bộ location-service thoát. Goroutine không phải container và không có cách ly tài nguyên riêng.
 
-Khoảng cách matched observation giữa match và congestion nhỏ hơn:
+## Baseline đã đạt
 
-```text
-556.123 - 547.037 = 9.086 observation
-```
+Cấu hình: 2 GraphHopper, trace 5 point, overlap 1, `gps_accuracy=10`.
 
-Do đó bottleneck quan sát được nằm trước congestion, chủ yếu ở map matching/GraphHopper; chưa có bằng chứng congestion worker là bottleneck.
+### HTTP và Kafka ingestion
 
-### Container resources
+| Chỉ số | Kết quả |
+|---|---:|
+| HTTP thành công | 100% (72/72) |
+| Vegeta mean / P95 / P99 | 400 / 565 / 809 ms |
+| Vegeta max | 826 ms |
+| Đọc CSV và đưa vào Kafka | 346 ms/request |
+| Chờ Kafka delivery callback | 12 ms/request |
+| Tổng server-side | 358 ms/request |
+| GPS nhận và publish | 1.440.000 / 1.440.000 |
+| Kafka publish lỗi | 0 |
 
-| Container | CPU | RAM | Network I/O |
+Phần lớn HTTP latency nằm ở việc đọc CSV 20.000 dòng và enqueue Kafka. Thời gian chờ Kafka xác nhận chỉ khoảng 12 ms.
+
+### Map matching
+
+| Chỉ số | Kết quả |
+|---|---:|
+| Raw record consume / commit | 1.440.000 / 1.440.000 |
+| Trace gửi GraphHopper | 274.342 |
+| Map matching trung bình | 5,56 ms/trace |
+| Throughput trung bình | khoảng 773 trace/giây |
+| Trung bình mỗi replica | khoảng 386 trace/giây |
+| Retry / request lỗi | 0 / 0 |
+| Kafka raw lag sau run | 0 |
+
+Thời gian map matching không nằm trong HTTP latency vì được xử lý phía sau Kafka.
+
+### Congestion và Tile38
+
+| Chỉ số | Kết quả |
+|---|---:|
+| Congestion window | 3 phút |
+| Flush / flush lỗi | 12 / 0 |
+| Tile38 update | 6 |
+| Tile38 lỗi | 0 |
+| Kafka matched lag sau run | 0 |
+
+### Tài nguyên
+
+| Service | CPU trung bình | CPU peak | RAM trung bình | RAM peak |
+|---|---:|---:|---:|---:|
+| location-service | 0,758 core | 1,890 | 367 MB | 770 MB |
+| GraphHopper 1 | 0,701 | 1,773 | 2.192 MB | 2.251 MB |
+| GraphHopper 2 | 0,684 | 1,796 | 2.047 MB | 2.206 MB |
+| Kafka | 0,767 | 1,946 | 763 MB | 868 MB |
+| Tile38 | 0,013 | 0,082 | 307 MB | 317 MB |
+
+Kết luận: baseline xử lý ổn định khoảng 4.000 GPS point/giây trên máy thử nghiệm, không restart và không còn Kafka lag sau run.
+
+Kết quả gốc: `traffic-system/data/benchmark-results/gps-20000-20260805-085215`.
+
+## Thử nghiệm 4 replica thất bại
+
+Cấu hình: 4 GraphHopper, trace 8 point, `gps_accuracy=6`.
+
+- Docker API và cAdvisor nhiều lần timeout.
+- location-service restart giữa benchmark.
+- 83 request GraphHopper lỗi, 5/8 match worker bị giữ trong retry.
+- Map matching trung bình tăng lên khoảng 1,32 giây, lớn nhất 6,53 giây.
+- HTTP server-side lớn nhất 10,58 giây.
+- Watchdog dừng benchmark sau 8 phút, không có kết quả throughput hoàn chỉnh.
+
+Kết luận: không dùng run này để so sánh performance. Việc đổi ba yếu tố cùng lúc cũng không xác định được yếu tố nào gây suy giảm.
+
+Kết quả gốc: `traffic-system/data/benchmark-results/gps-20000-20260805-093553`.
+
+## Variant trace 8 và accuracy 6 đã đạt
+
+Cấu hình: 2 GraphHopper, trace 8 point, overlap 1, `gps_accuracy=6`.
+
+| Chỉ số | Baseline 5/10 | Variant 8/6 | Thay đổi |
 |---|---:|---:|---:|
-| location-service | 169,38% | 509,4 MiB | 371 / 216 MB |
-| Kafka | 212,03% | 786,3 MiB | 174 / 130 MB |
-| GraphHopper 1 | 129,80% | 1,970 GiB | 20,7 / 17 MB |
-| GraphHopper 2 | 187,07% | 2,016 GiB | 20,7 / 17 MB |
-| Tile38 | 1,08% | 595,6 MiB | 9 / 6,87 kB |
+| HTTP mean | 400 ms | 326 ms | giảm 18,5% |
+| HTTP P95 | 565 ms | 701 ms | tăng 24,1% |
+| HTTP P99 | 809 ms | 802 ms | gần như ngang |
+| HTTP max | 826 ms | 815 ms | giảm 1,3% |
+| Server-side mean | 358 ms | 293 ms | giảm 18,1% |
+| Trace gửi GraphHopper | 274.342 | 156.595 | giảm 42,9% |
+| Map matching mean | 5,56 ms | 5,41 ms | giảm 2,7% |
+| Match retry/lỗi | 0 / 0 | 0 / 0 | không đổi |
 
-CPU trên 100% nghĩa là container dùng nhiều hơn một core. Tổng RAM của năm container chính xấp xỉ `5,86 GiB` trên Docker limit `7,627 GiB`; headroom còn khoảng `1,77 GiB`, chưa tính simulator, cAdvisor, Kafka UI và Docker overhead.
+| Service | CPU TB baseline | CPU TB variant | RAM TB baseline | RAM TB variant |
+|---|---:|---:|---:|---:|
+| location-service | 0,758 | 0,492 | 367 MB | 476 MB |
+| GraphHopper 1 + 2 | 1,385 | 0,846 | 4.239 MB | 3.815 MB |
+| Kafka | 0,767 | 0,583 | 763 MB | 779 MB |
+| Tile38 | 0,013 | 0,012 | 307 MB | 328 MB |
 
-Không được suy memory leak từ hai snapshot khác phase. Cần đo location-service ngay sau từng tick congestion 5 phút để xác nhận bucket được prune và RAM có quay về mức ổn định hay không.
+- 1.440.000 GPS point được consume và commit đầy đủ.
+- Kafka raw/matched lag sau run bằng 0.
+- Không có retry, lỗi match, lỗi congestion, lỗi Tile38, restart hoặc OOM.
+- 12 congestion flush và 9 Tile38 update hoàn tất.
+- Tỷ lệ matched trên fake GPS thay đổi nhẹ từ 12,77% xuống 12,42%; chưa dùng số này để kết luận chất lượng.
 
-## Tiêu chí kết luận
+Kết luận: trace 8 giảm đáng kể số request và CPU GraphHopper, đồng thời cải thiện latency trung bình. P95 chưa tốt hơn và P99 gần như không đổi. Cấu hình 8/6 đạt yêu cầu ổn định nhưng vẫn cần dữ liệu GPS thật để đánh giá chất lượng matching.
 
-Run chỉ được coi là đạt khi có đủ các bằng chứng sau:
+Kết quả gốc: `traffic-system/data/benchmark-results/gps-20000-20260805-101337`.
 
-- Simulator `completed`, received/published bằng `9.000.000`, không reject.
-- Kafka consumer lag không tăng liên tục hoặc được tiêu hết trong thời gian hồi phục đã chấp nhận.
-- Có ít nhất hai flush congestion thành công sau khi đã có dữ liệu.
-- `flush_failed=0`, `tile38_failed=0`; missing edge được giải thích nếu khác 0.
-- Car và bike đều tạo measurement độc lập, không ghi đè fallback của nhau.
-- RAM location-service không tăng không giới hạn qua các tick 5 phút.
-- API latency và match latency được đánh giá theo percentile hoặc histogram; average đơn lẻ không đủ.
+## Capacity 30.000 tài xế đã đạt
 
-## Snapshot sau tick congestion đầu tiên — 15:25:01 +07:00
+Cấu hình: 2 GraphHopper, trace 8 point, overlap 1, `gps_accuracy=6`.
 
-Simulator vẫn `running_load`; location-service uptime `318,883s`. Bốn congestion worker đã đi qua cùng scheduler boundary đầu tiên.
+- 120 request trong 10 phút, mỗi request chứa 30.000 GPS point.
+- Tổng cộng 3.600.000 point, trung bình khoảng 6.000 point/giây.
+- HTTP thành công 100%; mean 576 ms, P95 890 ms, P99 1,06 giây, max 1,13 giây.
+- Server-side trung bình 526 ms: đọc CSV/enqueue Kafka 516 ms, chờ Kafka delivery 11 ms.
+- Kafka pending peak là 6.634 record, chưa chạm giới hạn producer buffer 10.000.
+- 418.209 trace; map matching trung bình 5,52 ms; không retry hoặc lỗi.
+- 3.600.000 raw record được consume và commit đầy đủ.
+- 16 congestion flush, trung bình 60 ms; 19 Tile38 update; không lỗi.
+- Kafka raw/matched lag hiện tại bằng 0; không container nào restart hoặc OOM.
 
-| Metric | Giá trị |
+| Service | CPU trung bình | CPU peak | RAM trung bình | RAM peak |
+|---|---:|---:|---:|---:|
+| location-service | 0,954 core | 2,206 | 760 MB | 1.241 MB |
+| GraphHopper 1 | 0,738 | 1,903 | 1.688 MB | 1.872 MB | 
+| GraphHopper 2 | 0,754 | 1,869 | 2.229 MB | 2.342 MB |
+| Kafka | 0,849 | 1,958 | 798 MB | 1.025 MB |
+| Tile38 | 0,012 | 0,081 | 302 MB | 315 MB |
+
+Kết luận: đây là capacity test mới nhất. Cấu hình hiện tại chịu                              
+ ổn định 30.000 tài xế trên máy thử nghiệm. Latency tăng theo kích thước batch nhưng vẫn thấp hơn giới hạn 5 giây và Kafka producer vẫn còn headroom.
+
+Kết quả gốc: `traffic-system/data/benchmark-results/gps-30000-20260805-102732`.
+
+## Capacity 40.000 tài xế — phát hiện nghẽn Kafka producer buffer
+
+Ngày đo: 06/08/2026. Cấu hình: 2 GraphHopper, trace 8 point, overlap 1, `gps_accuracy=6`.
+
+- 72 request trong 6 phút, mỗi request chứa 40.000 GPS point.
+- Tổng cộng 2.880.000 point, trung bình khoảng 8.090 point/giây.
+
+### Lần 1 — Kafka producer dùng buffer mặc định (10.000 record)
+
+| Chỉ số | Kết quả |
 |---|---:|
-| GPS published | 2.170.000 |
-| Raw consumed/committed | 1.215.503 / 1.215.262 |
-| Match observations | 1.035.493 |
-| Congestion consumed/used | 1.025.341 / 821.511 |
-| Congestion flushes | 4 |
-| Flush failed | 0 |
-| Buckets flushed | 2.191 |
-| Congestion records committed | 933.022 |
-| Tile38 updates | 2.191 |
-| Tile38 missing/failed | 0 / 0 |
-| Flush latency average/max | 7.025,31 / 7.267,30 ms |
+| HTTP thành công | 100% (72/72) |
+| Vegeta mean / P95 / P99 | 1,73 s / 4,76 s / 9,44 s |
+| Vegeta max | 9,74 s |
+| Kafka pending peak | 10.001 record |
+| CSV processing trung bình / lớn nhất | 1.304 ms / 9.673 ms |
+| Kafka delivery wait trung bình / lớn nhất | 31 ms / 413 ms |
+| Match retry attempts | 4 |
+| Match requests_failed | 4 |
 
-Raw backlog proxy tại snapshot:
+`kafka_pending_peak` chạm gần đúng giới hạn `MaxBufferedRecords` mặc định của franz-go (10.000), khớp với mốc cảnh báo headroom đã ghi ở benchmark 30.000 tài xế (6.634/10.000). Khi buffer đầy, `Produce()` bị chặn chờ chỗ trống, kéo theo CSV processing latency tăng gần tới `RecordDeliveryTimeout` (10s) — giải thích trực tiếp P99/max của Vegeta.
 
-```text
-2.170.000 - 1.215.503 = 954.497 event
-```
+Kết quả gốc: `traffic-system/data/benchmark-results/gps-40000-graphhopper`.
 
-So với snapshot trước, backlog proxy tăng `131.830` event trong khoảng 74 giây. Vì vậy matching chưa theo kịp ingress `10.000 point/s` trong khoảng đo này. Congestion bám sát output của matching hơn:
+### Sửa: tăng `kgo.MaxBufferedRecords` lên 50.000
 
-```text
-1.035.493 - 1.025.341 = 10.152 observation
-```
+Thay đổi trong `internal/kafka/client.go`, chạy lại đúng cấu hình.
 
-Kết luận tạm thời:
+| Chỉ số | Buffer 10.000 | Buffer 50.000 | Thay đổi |
+|---|---:|---:|---:|
+| Vegeta mean | 1,73 s | 1,09 s | giảm 37% |
+| Vegeta P95 | 4,76 s | 1,73 s | giảm 63,5% |
+| Vegeta P99 | 9,44 s | 2,64 s | giảm 72% |
+| Vegeta max | 9,74 s | 2,85 s | giảm 71% |
+| Kafka pending peak | 10.001 | 37.494 | còn ~25% headroom tới trần mới |
+| CSV processing trung bình / lớn nhất | 1.304 / 9.673 ms | 959 / 2.642 ms | giảm mạnh |
+| Match retry attempts / requests_failed | 4 / 4 | 0 / 0 | hết lỗi |
 
-- Congestion và Tile38 đã hoàn thành tick đầu tiên không lỗi.
-- Flush khoảng 7 giây, nhỏ hơn chu kỳ 300 giây nhưng cần tiếp tục theo dõi khi bucket/data tăng.
-- Bottleneck hiện hành vẫn là map matching trước congestion.
-- Run chưa đạt capacity target vì raw backlog vẫn tăng.
+| Service | CPU TB (10k) | CPU TB (50k) | RAM TB (10k) | RAM TB (50k) |
+|---|---:|---:|---:|---:|
+| location-service | 1,191 | 1,386 | 607 MB | 663 MB |
+| GraphHopper 1 | 1,344 | 1,163 | 2.075 MB | 2.166 MB |
+| GraphHopper 2 | 1,272 | 1,239 | 1.851 MB | 1.953 MB |
+| Kafka | 1,096 | 1,097 | 676 MB | 654 MB |
+| Tile38 | 0,051 | 0,042 | 362 MB | 252 MB |
 
-Snapshot container ngay sau flush:
+CPU/RAM trung bình gần như không đổi giữa hai lần chạy — bằng chứng đây là nghẽn cấu hình buffer (client-side), không phải thiếu tài nguyên CPU/RAM thật.
 
-| Container | CPU | RAM |
-|---|---:|---:|
-| location-service | 169,04% | 657,8 MiB |
-| Kafka | 88,44% | 905,8 MiB |
-| GraphHopper 1 | 180,84% | 1,902 GiB |
-| GraphHopper 2 | 238,27% | 1,974 GiB |
-| Tile38 | 3,31% | 523,2 MiB |
+**Lưu ý quan trọng, khác với các benchmark 20.000/30.000 trước:** ở quy mô 40.000 tài xế, `raw_consumed` sau 185 giây chờ **chưa bằng** `gps_published` ở cả hai lần chạy (buffer 10.000: 2.779.612/2.880.000; buffer 50.000: 2.588.231/2.880.000) — nghĩa là **vẫn còn Kafka raw lag khi script kết thúc**, khác hẳn baseline 20k/30k đã đạt lag = 0. 185 giây chờ mặc định (thiết kế quanh window congestion 3 phút ở quy mô nhỏ hơn) không đủ để match worker rút hết backlog ở 40k. Không nên coi 40.000 tài xế là "đã đạt capacity ổn định" như kết luận ở mốc 30.000 — cần tăng `PostRunWaitSeconds` hoặc đo lag riêng sau khi script kết thúc trước khi kết luận.
 
-RAM location-service tăng từ `509,4 MiB` lên `657,8 MiB` giữa hai snapshot đang phát tải. Chưa thể gọi đây là leak; phải kiểm tra sau tick thứ hai và sau giai đoạn drain.
+Kết luận: tăng `MaxBufferedRecords` giải quyết đúng nút thắt buffer, cải thiện rõ rệt tail latency (P99 giảm 72%). Nhưng ở 40.000 tài xế hệ thống bắt đầu lộ giới hạn khác (raw lag không về 0 trong thời gian chờ chuẩn) — cần điều tra thêm trước khi công bố đây là capacity mới, và có thể cần tăng buffer hơn nữa (ví dụ 100.000) nếu định thử quy mô lớn hơn.
 
-## Snapshot cần bổ sung
+Kết quả gốc: `traffic-system/data/benchmark-results/gps-40000-graphhopper-buffer50k`.
 
-1. Phút 10 của `running_load`.
-2. Khi simulator `completed`.
-3. Sau khi dừng phát tải 5–10 phút để đo thời gian tiêu backlog và RAM hồi phục.
+## Cửa sổ congestion
 
-## Direct congestion — 50.000 tài xế, 10.000 matched point/s
+Chi phí một lần flush hiện thấp, nên cả 2 và 3 phút đều khả thi về performance. Cửa sổ 2 phút giảm độ trễ hiển thị trung bình từ khoảng 1,5 phút xuống 1 phút, nhưng giảm số mẫu trên mỗi edge khoảng một phần ba và có thể làm traffic dao động hoặc nhấp nháy hơn.
 
-Đây là benchmark capacity chính cho kiến trúc congestion 5 phút. Nó không cần dữ liệu GPS thật và cố ý bỏ qua HTTP, validation, lọc trace và GraphHopper.
+Tạm thời giữ cửa sổ 3 phút để ưu tiên độ ổn định. Quyết định giảm xuống 2 phút chỉ nên thực hiện sau khi kiểm tra dữ liệu GPS thật, mật độ mẫu theo edge và hành vi refresh của UI. Một hướng khác là cập nhật UI mỗi 2 phút nhưng tính trên rolling window dài hơn để cân bằng độ mới và độ ổn định.
 
-### Hợp đồng tải
-
-| Thuộc tính | Giá trị |
-|---|---:|
-| Tài xế | 50.000 identity |
-| Car / bike | 25.000 / 25.000, xử lý độc lập |
-| Chu kỳ mỗi tài xế | 1 observation / 5 giây |
-| Tổng tải | 10.000 observation / giây |
-| Thời lượng | 600 giây |
-| Tổng message kỳ vọng | 6.000.000 |
-| Segment | 5.000 traversal thật đọc từ Tile38 test |
-| Mật độ mỗi segment | 1 car + 1 bike / giây |
-| Congestion | 4 worker, window 5 phút, update 5 phút |
-| Speed ratio | `v/vff = 0,6` |
-
-Mỗi message là một `MatchedObservation` hợp lệ: `matched=true`, `traffic_eligible=true`, trạng thái `IN_TRIP`, có `graph_version`, `traversal_key`, `road_class`, `vehicle_type` và tốc độ ứng viên. Generator dùng topic và consumer group mới cho từng run, chỉ ghi collection test không có hậu tố `_prod`.
-
-### Cách chạy
-
-Không chạy đồng thời simulator full pipeline hoặc location-service đang drain backlog. Từ thư mục repository:
+## Lệnh benchmark chuẩn
 
 ```powershell
-$runId = "congestion-direct-" + [DateTimeOffset]::UtcNow.ToString("yyyyMMdd-HHmmss")
-$topic = "gps.matched.perf.$runId"
-$group = "$runId-group"
-
-docker compose exec kafka /opt/kafka/bin/kafka-topics.sh `
-  --bootstrap-server kafka:29092 `
-  --create --topic $topic --partitions 8 --replication-factor 1
-
-docker compose -f docker-compose.yml -f docker-compose.perf.yml run --rm --no-deps `
-  --entrypoint /app/congestion-load `
-  location-service `
-  --brokers kafka:29092 `
-  --tile38 tile38:9851 `
-  --topic $topic `
-  --consumer-group $group `
-  --duration 10m `
-  --post-wait 30s |
-  Tee-Object "data/benchmark-results/$runId-result.json"
+powershell -ExecutionPolicy Bypass `
+  -File tools\gps-benchmark\run-performance.ps1 `
+  -Drivers 20000 `
+  -EventsPerDriver 72 `
+  -DurationMinutes 6
 ```
 
-JSON cuối lệnh phải được lưu cùng snapshot `docker stats`. Các trường quyết định:
-
-- `produced = 6.000.000`, `produce_failed = 0`.
-- `slow_ticks` và `maximum_tick_latency_ms` cho biết producer có giữ được 10.000/s hay không.
-- `metrics.congestion.consumed` và Kafka group lag xác nhận worker đã theo kịp.
-- `flush_failed = 0`, `tile38_failed = 0`, có ít nhất hai scheduler boundary 5 phút được quan sát nếu tính cả giai đoạn chờ phù hợp.
-- RAM phải ổn định sau khi bucket cửa sổ cũ được prune; build thành công hoặc một flush thành công chưa đủ kết luận pass.
-
-Container one-off dùng cùng image nên kế thừa healthcheck HTTP `/health`. Binary `congestion-load` không mở HTTP server; vì vậy nhãn Docker `unhealthy` trong lúc benchmark không phải lỗi benchmark. Dùng exit code, JSON cuối và Kafka/Tile38 metrics để kết luận.
-
-### Kết quả
-
-Run `congestion-direct-20260814-154100` bắt đầu lúc `15:38:05 +07:00` ngày 14/08/2026. GraphHopper, simulator, Kafka UI và location-service thường được dừng sau phút đầu để cô lập đúng ba thành phần: container direct, Kafka và Tile38.
-
-| Kết quả | Giá trị |
-|---|---:|
-| Produced / failed | 6.000.000 / 0 |
-| Congestion consumed / used | 6.000.000 / 6.000.000 |
-| Slow producer tick | 0 |
-| Producer tick max | 278,11 ms |
-| Flush | 8 = 4 worker × 2 boundary |
-| Flush failed | 0 |
-| Flush latency avg / max | 2.290,25 / 2.531,05 ms |
-| Bucket flushed | 10.000 |
-| Tile38 update / missing / failed | 10.000 / 0 / 0 |
-| Tile38 latency avg / max | 0,83 / 32,72 ms |
-| Kafka records committed | 5.970.000 |
-| Offset chưa commit khi process thoát | 30.000 |
-
-Kết quả resource từ 112–119 mẫu cAdvisor, chu kỳ 5 giây:
-
-| Thành phần | CPU avg / max | Working set peak |
-|---|---:|---:|
-| Direct producer + 4 congestion worker | 34,86% / 173,00% | 3.783,29 MiB |
-| Kafka | 43,69% / 187,76% | 1.370,05 MiB |
-| Tile38 | 2,39% / 61,73% | 571,33 MiB |
-
-Hai GraphHopper còn xuất hiện trong 17 mẫu đầu của file cAdvisor trước khi được dừng; không tính chúng vào bảng direct. Collector không có lỗi lấy mẫu.
-
-Ba edge Tile38 kiểm tra sau run đều cho cùng hợp đồng đầu ra:
-
-```text
-car_data_sufficient  = 1
-car_driver_count     = 300
-car_sample_count     = 300
-car_ratio            = 0.6
-car_traffic_status   = MODERATE
-bike_data_sufficient = 1
-bike_driver_count    = 300
-bike_sample_count    = 300
-bike_ratio           = 0.6
-bike_traffic_status  = MODERATE
-window_seconds       = 300
-update_interval      = 300
-fallback_initial     = 360
-fallback_step        = 180
-```
-
-### Kết luận direct
-
-Congestion **đạt throughput 10.000 matched point/s trong 10 phút** trên máy đo: producer không trễ tick, worker consume/use đủ 6 triệu observation, hai boundary hoàn thành trong khoảng 2,5 giây và Tile38 không lỗi. Car và bike được tổng hợp độc lập, cùng ra đúng ratio giả lập `0,6` và `MODERATE`.
-
-Chưa được coi là soak/memory pass dài hạn. Working set đạt đỉnh khoảng `3,69 GiB` và không có thời gian quan sát plateau sau nhiều hơn hai cửa sổ. Cần chạy 30–60 phút để xác nhận heap reuse/GC ổn định. Ngoài ra, commit chỉ xảy ra theo flush nên 30.000 observation cuối đã xử lý nhưng chưa commit khi binary thoát; restart sẽ đọc lại khoảng 3 giây dữ liệu và phải dựa vào tính idempotent của phép ghi.
-
-Artifact:
-
-- `data/benchmark-results/congestion-direct-20260814-154100-result.json`
-- `data/benchmark-results/congestion-direct-20260814-154100-cadvisor.jsonl`
-- `data/benchmark-results/congestion-direct-20260814-154100-cadvisor-errors.jsonl`
-
-Bài full-pipeline phía trên vẫn cần giữ riêng vì nó chứng minh map matching chỉ tạo `556.123` observation từ `1.430.000` GPS đã publish tại snapshot đầu tiên; kết quả direct không chứng minh HTTP/map matching chịu được 10.000 GPS/s.
-
-## A/B sau tối ưu sample memory
-
-Run tối ưu `congestion-direct-compact-20260814-160000` bắt đầu lúc `16:02:34 +07:00` ngày 14/08/2026. Input và môi trường cô lập giống baseline: 50.000 tài xế, 5.000 segment, 10.000 matched observation/s trong 600 giây, 4 congestion worker và hai boundary 5 phút.
-
-Tối ưu chỉ đổi representation nội bộ:
-
-- Bỏ `seenByDriver[driver] → map[timestamp]struct{}`.
-- Thay `time.Time` trong từng sample bằng `int64 UnixNano`.
-- Giữ slice timestamp có thứ tự, fast append cho dữ liệu tăng dần.
-- Binary search để deduplicate/chèn dữ liệu out-of-order.
-- Prune compact slice tại chỗ; không tái tạo timestamp map ở mỗi flush.
-
-Không thay đổi `MatchedObservation`, rolling lookback, khóa chống trùng, median, ngưỡng 5 tài xế, car/bike, fallback, API hoặc schema Tile38.
-
-### So sánh
-
-| Metric | Baseline | Tối ưu | Thay đổi |
-|---|---:|---:|---:|
-| Produced / consumed / used | 6M / 6M / 6M | 6M / 6M / 6M | Không đổi |
-| Produce failed / slow tick | 0 / 0 | 0 / 0 | Không đổi |
-| Producer tick max | 278,11 ms | 233,54 ms | -16,03% |
-| Working set peak congestion | 3.783,29 MiB | 1.411,38 MiB | **-62,69%** |
-| CPU congestion average | 34,86% | 26,80% | -23,12% |
-| CPU congestion max mẫu 5s | 173,00% | 103,44% | -40,21% |
-| Flush latency average | 2.290,25 ms | 1.763,46 ms | -23,00% |
-| Flush latency max | 2.531,05 ms | 1.911,54 ms | -24,48% |
-| Flush / failed | 8 / 0 | 8 / 0 | Không đổi |
-| Tile38 update/missing/failed | 10.000 / 0 / 0 | 10.000 / 0 / 0 | Không đổi |
-| Records committed | 5.970.000 | 5.970.000 | Không đổi |
-
-Producer tick max giảm khoảng `16%`; giá trị chính xác không phải capacity SLA và có thể dao động giữa run. Collector tối ưu có 115 mẫu congestion và không có lỗi lấy mẫu.
-
-Output Tile38 sau run giống baseline: cả car và bike có `driver_count=300`, `sample_count=300`, `ratio=0,6`, `traffic_status=MODERATE`, `window_seconds=300`, update `300`, fallback `360/180`.
-
-### Kết luận tối ưu
-
-Tối ưu sample memory thành công trong phạm vi đã chốt: giảm khoảng `2.371,91 MiB` working set mà không thay đổi output hoặc throughput. Flush và CPU cũng giảm vì không còn tạo lại hàng triệu timestamp hash entry trong prune.
-
-Chưa được suy tuyến tính thành capacity 35.000/s. Nếu nhân thô theo tải, peak riêng congestion có thể khoảng `4,9 GiB`, nhưng phân bố segment-driver, GC và Kafka/Tile38 làm kết quả phi tuyến. Cần benchmark 35.000 matched/s hoặc soak 30–60 phút trước khi chốt cấu hình production. Commit vẫn gắn với flush 5 phút; 30.000 record cuối đã xử lý nhưng chưa commit khi process kết thúc, nên đây là vấn đề tiếp theo cần tách khỏi chu kỳ publish.
-
-Artifact:
-
-- `data/benchmark-results/congestion-direct-compact-20260814-160000-result.json`
-- `data/benchmark-results/congestion-direct-compact-20260814-160000-cadvisor.jsonl`
-- `data/benchmark-results/congestion-direct-compact-20260814-160000-cadvisor-errors.jsonl`
+Fake GPS hiện chỉ dùng để đo độ ổn định và throughput, chưa dùng để kết luận chất lượng map matching hoặc congestion.

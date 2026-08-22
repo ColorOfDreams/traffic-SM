@@ -20,14 +20,31 @@ type MapCanvasProps = {
   mapMatchResult: MapMatchResult | null
   showGraph?: boolean
   showTrafficDetails?: boolean
+  showTrafficLegend?: boolean
   focus?: [number, number] | null
   trafficRefreshToken?: string | number | null
-  trafficMode?: "live" | "synthetic"
+  trafficMode?: "live" | "synthetic" | "off"
   trafficRefreshMs?: number
 	trafficVehicleType?: TrafficVehicleType
+  trafficCacheMs?: number
+  prioritizeInteraction?: boolean
   autoPan?: boolean
   onTrafficPerformanceSample?: (sample: TrafficPerformanceSample) => void
+  debugPoints?: DebugMapPoint[]
 }
+
+export type DebugMapPoint = {
+  row: number
+  longitude: number
+  latitude: number
+  decision: "accepted" | "filtered" | "rejected"
+  reason: string
+  driverID?: string
+  color?: string
+  pointRadius?: number
+}
+
+const EMPTY_DEBUG_POINTS: DebugMapPoint[] = []
 
 const MAP_STYLE = "https://tiles.openfreemap.org/styles/liberty"
 const DEFAULT_ZOOM = 13.5
@@ -47,6 +64,8 @@ const MATCHED_ROUTE_SOURCE_ID = "map-match-route"
 const RAW_POINT_SOURCE_ID = "map-match-raw-points"
 const SNAPPED_POINT_SOURCE_ID = "map-match-snapped-points"
 const SNAP_LINK_SOURCE_ID = "map-match-snap-links"
+const DEBUG_POINT_SOURCE_ID = "pipeline-debug-points"
+const DEBUG_POINT_LAYER_ID = "pipeline-debug-point-circles"
 
 const GRAPH_FORWARD_COLOR = "#2563eb"
 const GRAPH_REVERSE_COLOR = "#f97316"
@@ -54,6 +73,10 @@ const GRAPH_CENTERLINE_COLOR = "#22c55e"
 const SNAP_LINK_COLOR = "#eab308"
 const TRAFFIC_REFRESH_MS = 30_000
 const TRAFFIC_QUERY_CHUNK_SIZE = 2000
+const TRAFFIC_CACHE_MAX_ITEMS = 20_000
+const TRAFFIC_REQUEST_TIMEOUT_MS = 8_000
+const FEATURE_STATE_BATCH_SIZE = 300
+const TRAFFIC_QUERY_CONCURRENCY = 4
 
 const PERFORMANCE_CAMERA_STOPS: Array<[number, number]> = [
   [105.8342, 21.0278],
@@ -199,6 +222,85 @@ function addMapMatchLayers(map: maplibregl.Map) {
   })
 }
 
+function debugPointCollection(points: readonly DebugMapPoint[]): GeoJSON.FeatureCollection {
+  return {
+    type: "FeatureCollection",
+    features: points.map((point) => ({
+      type: "Feature",
+      properties: {
+        row: point.row,
+        decision: point.decision,
+        reason: point.reason,
+        driver_id: point.driverID ?? "",
+        color: point.color ?? null,
+        point_radius: point.pointRadius ?? null,
+      },
+      geometry: { type: "Point", coordinates: [point.longitude, point.latitude] },
+    })),
+  }
+}
+
+function addDebugPointLayer(map: maplibregl.Map, points: readonly DebugMapPoint[]) {
+  map.addSource(DEBUG_POINT_SOURCE_ID, { type: "geojson", data: debugPointCollection(points) })
+  map.addLayer({
+    id: DEBUG_POINT_LAYER_ID,
+    type: "circle",
+    source: DEBUG_POINT_SOURCE_ID,
+    paint: {
+      "circle-radius": ["coalesce", ["get", "point_radius"], ["interpolate", ["linear"], ["zoom"], 12, 3.5, 16, 6]],
+      "circle-color": [
+        "coalesce",
+        ["get", "color"],
+        [
+          "match", ["get", "reason"],
+          "matching_candidate", "#22c55e",
+          "lifecycle_control", "#f59e0b",
+          ["match", ["get", "decision"], "accepted", "#22c55e", "filtered", "#ef4444", "#94a3b8"],
+        ],
+      ],
+      "circle-stroke-color": [
+        "match", ["get", "decision"],
+        "filtered", "#ef4444",
+        "rejected", "#64748b",
+        "#ffffff",
+      ],
+      "circle-stroke-width": ["match", ["get", "decision"], "filtered", 2.5, 1.5],
+      "circle-opacity": ["match", ["get", "decision"], "filtered", 0.48, 0.94],
+    },
+  })
+}
+
+function createDebugMarkers(map: maplibregl.Map, points: readonly DebugMapPoint[]) {
+  return points.map((point) => {
+    const element = document.createElement("button")
+    const markerBorder = point.decision === "filtered"
+      ? "3px solid #ef4444"
+      : point.reason === "lifecycle_control"
+        ? "3px solid #f59e0b"
+        : "2px solid #ffffff"
+    element.type = "button"
+    element.setAttribute("aria-label", `${point.driverID ?? "GPS"}, dòng ${point.row}, ${point.reason}`)
+    Object.assign(element.style, {
+      width: "14px",
+      height: "14px",
+      padding: "0",
+      borderRadius: "9999px",
+      border: markerBorder,
+      backgroundColor: point.color ?? "#94a3b8",
+      boxShadow: "0 1px 5px rgba(15, 23, 42, 0.8)",
+      cursor: "pointer",
+      opacity: point.decision === "filtered" ? "0.62" : "0.96",
+    })
+    const popup = document.createElement("div")
+    popup.className = "grid gap-1 text-xs"
+    popup.textContent = `${point.driverID ? `${point.driverID} · ` : ""}Dòng ${point.row} · ${point.decision} · ${point.reason}`
+    return new maplibregl.Marker({ element })
+      .setLngLat([point.longitude, point.latitude])
+      .setPopup(new maplibregl.Popup({ closeButton: true, maxWidth: "320px" }).setDOMContent(popup))
+      .addTo(map)
+  })
+}
+
 function setGeoJSON(map: maplibregl.Map, sourceId: string, data: GeoJSON.GeoJSON) {
   const source = map.getSource(sourceId) as GeoJSONSource | undefined
   source?.setData(data)
@@ -279,6 +381,29 @@ function trafficKeyChunks(keys: number[]) {
   return chunks
 }
 
+async function queryTrafficChunks(
+  city: CityId,
+  vehicleType: TrafficVehicleType,
+  keys: number[],
+  signal: AbortSignal,
+) {
+  const chunks = trafficKeyChunks(keys)
+  const items: TrafficItem[] = []
+  for (let start = 0; start < chunks.length; start += TRAFFIC_QUERY_CONCURRENCY) {
+    if (signal.aborted) return items
+    const responses = await Promise.all(
+      chunks.slice(start, start + TRAFFIC_QUERY_CONCURRENCY).map((chunk) => queryTraffic(
+        city,
+        vehicleType,
+        chunk,
+        signal,
+      )),
+    )
+    for (const response of responses) items.push(...response)
+  }
+  return items
+}
+
 function trafficPopupContent(item: TrafficItem) {
   const effective = effectiveTrafficState(item)
   const container = document.createElement("div")
@@ -310,20 +435,48 @@ function trafficPopupContent(item: TrafficItem) {
   return container
 }
 
-function applyTrafficFeatureStates(
-  map: maplibregl.Map,
-  items: Iterable<TrafficItem>,
+function changedTrafficItems(
+  previous: ReadonlyMap<number, TrafficItem>,
+  next: Iterable<TrafficItem>,
 ) {
-  for (const item of items) {
-    const effective = effectiveTrafficState(item)
-    map.setFeatureState(
-      { source: GRAPH_SOURCE_ID, sourceLayer: GRAPH_SOURCE_LAYER, id: item.traversal_key },
-      {
-        ...item,
-        display_traffic_status: effective.traffic_status,
-        display_ratio: effective.ratio,
-      },
-    )
+  const changed: TrafficItem[] = []
+  for (const item of next) {
+    const oldItem = previous.get(item.traversal_key)
+    if (!oldItem) {
+      changed.push(item)
+      continue
+    }
+    const oldState = effectiveTrafficState(oldItem)
+    const nextState = effectiveTrafficState(item)
+    if (oldState.traffic_status !== nextState.traffic_status || oldState.ratio !== nextState.ratio) {
+      changed.push(item)
+    }
+  }
+  return changed
+}
+
+async function applyTrafficFeatureStates(
+  map: maplibregl.Map,
+  items: readonly TrafficItem[],
+  signal: AbortSignal,
+) {
+  for (let start = 0; start < items.length; start += FEATURE_STATE_BATCH_SIZE) {
+    if (signal.aborted) return
+    const end = Math.min(start + FEATURE_STATE_BATCH_SIZE, items.length)
+    for (let index = start; index < end; index++) {
+      const item = items[index]
+      const effective = effectiveTrafficState(item)
+      map.setFeatureState(
+        { source: GRAPH_SOURCE_ID, sourceLayer: GRAPH_SOURCE_LAYER, id: item.traversal_key },
+        {
+          display_traffic_status: effective.traffic_status,
+          display_ratio: effective.ratio,
+        },
+      )
+    }
+    if (end < items.length) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+    }
   }
 }
 
@@ -332,13 +485,17 @@ export function MapCanvas({
   mapMatchResult,
   showGraph = true,
   showTrafficDetails = false,
+  showTrafficLegend = true,
   focus = null,
   trafficRefreshToken = null,
   trafficMode = "live",
   trafficRefreshMs = TRAFFIC_REFRESH_MS,
 	trafficVehicleType = "bike",
+  trafficCacheMs = 0,
+  prioritizeInteraction = false,
   autoPan = false,
   onTrafficPerformanceSample,
+  debugPoints = EMPTY_DEBUG_POINTS,
 }: MapCanvasProps) {
   const focusLongitude = focus?.[0] ?? null
   const focusLatitude = focus?.[1] ?? null
@@ -346,13 +503,17 @@ export function MapCanvas({
   const mapRef = useRef<maplibregl.Map | null>(null)
   const cityRef = useRef(city)
   const focusRef = useRef(focus)
+  const debugPointsRef = useRef(debugPoints)
+  const debugMarkersRef = useRef<maplibregl.Marker[]>([])
   const loadedRef = useRef(false)
   const trafficItemsRef = useRef(new Map<number, TrafficItem>())
   const refreshTrafficRef = useRef<() => void>(() => {})
+  const cancelTrafficRef = useRef<() => void>(() => {})
   const performanceSampleRef = useRef(onTrafficPerformanceSample)
 	const trafficVehicleTypeRef = useRef(trafficVehicleType)
   cityRef.current = city
   performanceSampleRef.current = onTrafficPerformanceSample
+	debugPointsRef.current = debugPoints
 	trafficVehicleTypeRef.current = trafficVehicleType
   const [mapFailed, setMapFailed] = useState(false)
   const [trafficError, setTrafficError] = useState("")
@@ -374,6 +535,14 @@ export function MapCanvas({
       center: focusRef.current ?? CITIES[city].center,
       zoom: focusRef.current ? 16 : DEFAULT_ZOOM,
       attributionControl: false,
+      renderWorldCopies: false,
+      ...(prioritizeInteraction ? {
+        pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+        maxPitch: 0,
+        dragRotate: false,
+        touchPitch: false,
+        pitchWithRotate: false,
+      } : {}),
     })
     mapRef.current = map
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right")
@@ -385,6 +554,7 @@ export function MapCanvas({
     let trafficRefreshInterval: number | null = null
     let performanceCameraInterval: number | null = null
     let syntheticTick = 0
+    const trafficCache = new Map<string, { item: TrafficItem; expiresAt: number }>()
 
     function setTrafficOpacity(visible: boolean) {
       if (!map.getLayer(TRAFFIC_LAYER_ID)) return
@@ -397,14 +567,24 @@ export function MapCanvas({
         setTrafficOpacity(false)
         return
       }
+      if (trafficMode === "off") {
+        setTrafficOpacity(false)
+        setTrafficError("")
+        return
+      }
       const totalStarted = performance.now()
-      applyTrafficFeatureStates(map, trafficItemsRef.current.values())
       const traversalKeys = visibleTraversalKeys(map)
       if (traversalKeys.length === 0) return
 
       trafficAbortController?.abort()
       const controller = new AbortController()
       trafficAbortController = controller
+      cancelTrafficRef.current = () => controller.abort()
+      let timedOut = false
+      const requestTimeout = window.setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, TRAFFIC_REQUEST_TIMEOUT_MS)
       try {
         const dataStarted = performance.now()
         let items: TrafficItem[]
@@ -415,11 +595,53 @@ export function MapCanvas({
 			vehicle_type: trafficVehicleTypeRef.current,
 		  }))
         } else {
-          const chunks = trafficKeyChunks(traversalKeys)
-          const responses = await Promise.all(
-            chunks.map((keys) => queryTraffic(cityRef.current, trafficVehicleTypeRef.current, keys, controller.signal)),
-          )
-          items = responses.flat()
+          const now = Date.now()
+          const vehicleType = trafficVehicleTypeRef.current
+          const cachedItems: TrafficItem[] = []
+          const missingKeys: number[] = []
+
+          for (const traversalKey of traversalKeys) {
+            const cacheKey = `${vehicleType}:${traversalKey}`
+            const cached = trafficCache.get(cacheKey)
+            if (trafficCacheMs > 0 && cached && cached.expiresAt > now) {
+              trafficCache.delete(cacheKey)
+              trafficCache.set(cacheKey, cached)
+              cachedItems.push(cached.item)
+            } else {
+              if (cached) trafficCache.delete(cacheKey)
+              missingKeys.push(traversalKey)
+            }
+          }
+
+          const missingRequest = missingKeys.length > 0
+            ? queryTrafficChunks(cityRef.current, vehicleType, missingKeys, controller.signal)
+            : Promise.resolve<TrafficItem[]>([])
+
+          if (cachedItems.length > 0) {
+            const immediateItems = new Map(trafficItemsRef.current)
+            for (const item of cachedItems) immediateItems.set(item.traversal_key, item)
+            const changedCachedItems = changedTrafficItems(trafficItemsRef.current, cachedItems)
+            await applyTrafficFeatureStates(map, changedCachedItems, controller.signal)
+            if (controller.signal.aborted || disposed) return
+            trafficItemsRef.current = immediateItems
+            setTrafficOpacity(true)
+          }
+
+          const fetchedItems = await missingRequest
+          if (trafficCacheMs > 0) {
+            const expiresAt = now + trafficCacheMs
+            for (const item of fetchedItems) {
+              const cacheKey = `${vehicleType}:${item.traversal_key}`
+              trafficCache.delete(cacheKey)
+              trafficCache.set(cacheKey, { item, expiresAt })
+            }
+            while (trafficCache.size > TRAFFIC_CACHE_MAX_ITEMS) {
+              const oldestKey = trafficCache.keys().next().value
+              if (oldestKey == null) break
+              trafficCache.delete(oldestKey)
+            }
+          }
+          items = cachedItems.concat(fetchedItems)
         }
         const dataMS = performance.now() - dataStarted
         if (disposed || controller.signal.aborted) return
@@ -430,11 +652,13 @@ export function MapCanvas({
           nextItems.set(item.traversal_key, item)
           nextCounts[effectiveTrafficState(item).traffic_status]++
         }
-        trafficItemsRef.current = nextItems
-        setTrafficCounts(nextCounts)
+        if (showTrafficLegend) setTrafficCounts(nextCounts)
         const featureStateStarted = performance.now()
-        applyTrafficFeatureStates(map, nextItems.values())
+        const changedItems = changedTrafficItems(trafficItemsRef.current, nextItems.values())
+        await applyTrafficFeatureStates(map, changedItems, controller.signal)
+        if (disposed || controller.signal.aborted) return
         const featureStateMS = performance.now() - featureStateStarted
+        trafficItemsRef.current = nextItems
         setTrafficOpacity(true)
         setTrafficError("")
         performanceSampleRef.current?.({
@@ -446,9 +670,13 @@ export function MapCanvas({
           total_ms: performance.now() - totalStarted,
         })
       } catch (error) {
-        if (controller.signal.aborted || disposed) return
-        setTrafficError(error instanceof Error ? error.message : "Không tải được dữ liệu giao thông")
+        if (disposed || (controller.signal.aborted && !timedOut)) return
+        setTrafficError(timedOut
+          ? "Máy chủ phản hồi chậm, bản đồ đang giữ dữ liệu giao thông gần nhất"
+          : error instanceof Error ? error.message : "Không tải được dữ liệu giao thông")
         if (trafficItemsRef.current.size === 0) setTrafficOpacity(false)
+      } finally {
+        window.clearTimeout(requestTimeout)
       }
     }
 
@@ -513,13 +741,19 @@ export function MapCanvas({
       addTrafficLayers(map)
       applyRoadClassFilters(map)
       addMapMatchLayers(map)
+      addDebugPointLayer(map, debugPointsRef.current)
+      debugMarkersRef.current = createDebugMarkers(map, debugPointsRef.current)
       loadedRef.current = true
+      if (focusRef.current) {
+        map.jumpTo({ center: focusRef.current, zoom: 16 })
+      }
       setMapFailed(false)
 
       map.on("zoomend", () => {
         applyRoadClassFilters(map)
         scheduleTrafficRefresh()
       })
+      map.on("movestart", () => trafficAbortController?.abort())
       map.on("moveend", scheduleTrafficRefresh)
       map.once("idle", scheduleTrafficRefresh)
       trafficRefreshInterval = window.setInterval(scheduleTrafficRefresh, trafficRefreshMs)
@@ -546,22 +780,39 @@ export function MapCanvas({
             .addTo(map)
         })
       }
+      map.on("mouseenter", DEBUG_POINT_LAYER_ID, () => { map.getCanvas().style.cursor = "pointer" })
+      map.on("mouseleave", DEBUG_POINT_LAYER_ID, () => { map.getCanvas().style.cursor = "" })
+      map.on("click", DEBUG_POINT_LAYER_ID, (event) => {
+        const feature = event.features?.[0]
+        if (!feature) return
+        const properties = feature.properties ?? {}
+        const container = document.createElement("div")
+        container.className = "grid gap-1 text-xs"
+        container.textContent = `${properties.driver_id ? `${properties.driver_id} · ` : ""}Dòng ${properties.row} · ${properties.decision} · ${properties.reason}`
+        new maplibregl.Popup({ closeButton: true, maxWidth: "320px" })
+          .setLngLat(event.lngLat)
+          .setDOMContent(container)
+          .addTo(map)
+      })
     })
     map.on("error", () => setMapFailed(true))
 
     return () => {
       disposed = true
-      trafficAbortController?.abort()
+      cancelTrafficRef.current()
+      for (const marker of debugMarkersRef.current) marker.remove()
+      debugMarkersRef.current = []
       if (trafficRefreshTimer != null) window.clearTimeout(trafficRefreshTimer)
       if (trafficRefreshInterval != null) window.clearInterval(trafficRefreshInterval)
       if (performanceCameraInterval != null) window.clearInterval(performanceCameraInterval)
       loadedRef.current = false
       refreshTrafficRef.current = () => {}
+      cancelTrafficRef.current = () => {}
       map.remove()
       mapRef.current = null
       maplibregl.removeProtocol("pmtiles")
     }
-  }, [autoPan, city, showGraph, showTrafficDetails, trafficMode, trafficRefreshMs])
+  }, [autoPan, city, prioritizeInteraction, showGraph, showTrafficDetails, showTrafficLegend, trafficCacheMs, trafficMode, trafficRefreshMs])
 
   useEffect(() => {
     const nextFocus: [number, number] | null = focusLongitude == null || focusLatitude == null
@@ -579,16 +830,30 @@ export function MapCanvas({
   }, [trafficRefreshToken])
 
 	useEffect(() => {
+		cancelTrafficRef.current()
 		trafficItemsRef.current.clear()
-		setTrafficCounts({ FREE: 0, MODERATE: 0, SLOW: 0, CONGESTED: 0 })
+		if (showTrafficLegend) setTrafficCounts({ FREE: 0, MODERATE: 0, SLOW: 0, CONGESTED: 0 })
 		refreshTrafficRef.current()
-	}, [trafficVehicleType])
+	}, [showTrafficLegend, trafficVehicleType])
 
   useEffect(() => {
     const map = mapRef.current
     if (!map || !loadedRef.current || !mapMatchResult) return
     displayMapMatchResult(map, mapMatchResult)
   }, [mapMatchResult])
+
+  useEffect(() => {
+    debugPointsRef.current = debugPoints
+    const map = mapRef.current
+    if (!map || !loadedRef.current) return
+    for (const marker of debugMarkersRef.current) marker.remove()
+    debugMarkersRef.current = createDebugMarkers(map, debugPoints)
+    setGeoJSON(map, DEBUG_POINT_SOURCE_ID, debugPointCollection(debugPoints))
+    if (debugPoints.length === 0) return
+    const bounds = new maplibregl.LngLatBounds()
+    for (const point of debugPoints) bounds.extend([point.longitude, point.latitude])
+    if (!bounds.isEmpty()) map.fitBounds(bounds, { padding: 70, maxZoom: 16, duration: 600 })
+  }, [debugPoints])
 
   return (
     <div className="absolute inset-0">
@@ -614,13 +879,13 @@ export function MapCanvas({
         </span>
       </div> : null}
 
-      <div className="pointer-events-none absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-xl border border-white/10 bg-card/90 px-3 py-2 text-xs shadow-xl backdrop-blur-xl">
+      {showTrafficLegend ? <div className="pointer-events-none absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-xl border border-white/10 bg-card/90 px-3 py-2 text-xs shadow-xl backdrop-blur-xl">
         <span className="font-semibold text-foreground">Giao thông</span>
         <span className="flex items-center gap-1 text-muted-foreground"><i className="h-2.5 w-5 rounded bg-green-500" />Thoáng {trafficCounts.FREE}</span>
         <span className="flex items-center gap-1 text-muted-foreground"><i className="h-2.5 w-5 rounded bg-yellow-400" />Đông {trafficCounts.MODERATE}</span>
         <span className="flex items-center gap-1 text-muted-foreground"><i className="h-2.5 w-5 rounded bg-red-500" />Chậm {trafficCounts.SLOW}</span>
         <span className="flex items-center gap-1 text-muted-foreground"><i className="h-2.5 w-5 rounded bg-red-900" />Tắc {trafficCounts.CONGESTED}</span>
-      </div>
+      </div> : null}
 
       {trafficError && !mapFailed ? (
         <div className="absolute bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-xl border border-amber-500/20 bg-card/95 px-4 py-2 text-sm text-amber-200 shadow-xl">

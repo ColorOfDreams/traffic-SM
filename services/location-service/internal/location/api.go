@@ -78,6 +78,12 @@ func NewHandler(
 	) {
 		writeJSON(responseWriter, http.StatusOK, metrics.Snapshot())
 	})
+	mux.HandleFunc("GET /metrics", func(
+		responseWriter http.ResponseWriter,
+		_ *http.Request,
+	) {
+		writePrometheusMetrics(responseWriter, metrics.Snapshot())
+	})
 
 	// Khi nhận được post từ location giả định, gọi hàm receiveLocation
 	mux.HandleFunc("POST /locations", func(

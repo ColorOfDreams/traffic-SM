@@ -1,0 +1,31 @@
+8	Nguyễn Minh Đức	Trần Gia Huy	26ai.huytg@vinuni.edu.vn	Phân tích dữ liệu GPS tài xế xác định thông tin độ tắc nghẽn	Bản đồ hiển thị được độ tắc nghẽn của của các đường lớn ở Hà Nội và HCM	
+1. Service được dựng hoàn chỉnh và chạy ổn định
+2. API docs + slide demo
+3. Website demo hiển thị được traffic cho HN và HCM	
+
+Tuần 1
+1. Tìm hiểu OSM, tile38, graphhopper
+2. Chọn framework, dựng dockerfile, dựng khung dự án
+3. Viết service đưa dữ liệu OSM vào tile38	 	
+
+Tuần 2
+Viết service tiếp nhận và xử lý GPS, matching với tile38 
+
+
+Tuần 3
+Viết service tổng hợp dữ liệu GPS thành traffic tương ứng với từng con đường	 
+    
+Tuần 4
+1. Đánh giá độ chính xác của dữ liệu đã tổng hợp
+2. Tối ưu thuật toán, xử lý edge case, xử lý được lượng dữ liệu lớn	 	
+
+
+Tuần 5
+1. Viết unit test
+2. Dựng API hiển thị dữ liệu traffic
+3. Dựng trang web demo hiển thị traffic	 	
+
+
+Tuần 6
+1. Hoàn thiện tài liệu HLD, miêu tả hệ thống, API docs
+2. Làm slide và luyện tập demo sản phẩm

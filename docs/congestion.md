@@ -1,27 +1,24 @@
 # Congestion 5 phút
 
-## 1. Mục tiêu
-
-Congestion đo mức chậm của tài xế trên từng directed segment so với reference speed. Producer ưu tiên tín hiệu ổn định cho routing/ETA bên ngoài, nên chỉ tính và công bố tối đa một lần mỗi 5 phút.
-
-## 2. Luồng dữ liệu
+## Luồng dữ liệu
 
 ```text
 Kafka gps.matched.v2
-→ validate và deduplicate
-→ group theo graph_version + traversal_key + vehicle_type + driver_id
-→ giữ observation trong 5 phút gần nhất
-→ median speed từng driver
-→ normalize theo reference speed
-→ với từng loại xe: kiểm tra tối thiểu 5 driver
-→ median driver ratio riêng cho car/bike
-→ phân loại và fallback từng loại độc lập
+→ validate MatchedObservation
+→ group theo graph_version + traversal_key + vehicle_type
+→ xác định tumbling event-time window 5 phút
+→ aggregate trực tiếp vào accumulator của window
+→ chờ grace 90 giây
+→ time-weighted average của speed ratio
+→ distinct driver kiểm tra đủ dữ liệu
+→ phân loại car/bike độc lập
 → cập nhật snapshot Tile38
+→ commit Kafka offset
 ```
 
-`traversal_key` là directed edge; hai chiều đường được tính độc lập.
+`traversal_key` là directed edge. Hai chiều đường, `car` và `bike` được tính độc lập.
 
-## 3. Input contract
+## Input contract
 
 Observation chỉ tham gia khi:
 
@@ -32,110 +29,110 @@ speed_observation_candidate = true
 status = IN TRIP
 vehicle_type ∈ {car, bike}
 traversal_key != null
-speed_mps và reference speed hợp lệ
+speed ∈ [0, 33.333...] m/s
+road_class có reference speed
 ```
 
-GPS chất lượng thấp vẫn được map matching để giữ continuity của trace, nhưng speed không được tính congestion. Candidate speed yêu cầu `horizontal_acc <20m`, có `speed_acc <=5m/s` và speed trong `0–120 km/h`; speed ngoài miền này thành `null`. `speed=0` vẫn hợp lệ vì có thể là tín hiệu dừng thực.
+`OFFLINE` bị loại từ ingestion. `ONLINE` chỉ là lifecycle control cho TripGate và không vào GraphHopper/congestion. TripGate loại stop trước map matching khi có bằng chứng chuyển sang `ONLINE`; congestion worker không tự loại observation chỉ vì một số xe đứng trong khi xe khác vẫn chạy, do tín hiệu này cũng có thể là đèn đỏ cho phép rẽ.
 
-Khóa chống trùng logic là `(graph_version, traversal_key, vehicle_type, driver_id, recorded_at)`.
+Khóa aggregate là `(graph_version, traversal_key, vehicle_type)`. `recorded_at` là event-time UTC và `speed` dùng đơn vị m/s.
 
-## 4. Rolling lookback và nhịp tính
+## Trạng thái trong RAM
 
-Worker đọc Kafka liên tục. Mỗi 5 phút, worker lấy thời điểm tính làm `window_ended_at`, đặt `window_started_at = window_ended_at - 5 phút`, loại mẫu cũ hơn mốc này rồi tổng hợp phần còn lại.
+Mỗi vehicle/window không giữ speed array theo driver. Nó giữ đúng một accumulator gồm:
 
-Đây là rolling lookback theo thời điểm tính, không phải tumbling event-time window. `recorded_at` quyết định mẫu còn nằm trong lookback hay không; lịch publish do worker điều khiển.
+- `weighted_ratio_sum`.
+- `total_weight`.
+- `sample_count`.
+- Danh sách hash cố định để đếm chính xác tối đa 20 driver, sau đó dùng HyperLogLog 256 register.
+- Bloom filter 8192 bit để chống trùng `(driver_id, recorded_at)` với bộ nhớ cố định.
 
-## 5. Median theo driver
+Trong grace period có thể đồng thời tồn tại hai accumulator cho một segment/type: window đang chờ final và window hiện tại. Accumulator đã final và ghi Tile38 thành công bị xóa.
+
+Không còn histogram, median từng driver, `personal stop` hay `shared delay` trong congestion worker. Một tài xế gửi nhiều observation sẽ đóng góp nhiều mẫu vào average; distinct driver chỉ quyết định dữ liệu có đủ điều kiện công bố hay không.
+
+## Công thức
+
+Với mỗi observation:
 
 ```text
-driver_median_speed = median(valid speed_mps của driver)
-driver_ratio = clamp(driver_median_speed / vehicle_reference_speed, 0, 1)
-vehicle_ratio = median(driver_ratio của các driver cùng vehicle_type)
-vehicle_score = 1 - vehicle_ratio
+ratio = clamp(speed / reference_speed, 0, 1)
 ```
 
-Mỗi driver chỉ có một phiếu. Gửi nhiều GPS point hơn không làm tăng trọng số.
-
-## 6. Điều kiện đủ dữ liệu
-
-Measurement của từng loại xe hợp lệ độc lập khi có:
+Mỗi observation dùng trọng số theo chính `recorded_at`:
 
 ```text
-vehicle_driver_count >= 5
+time_weight = 1 + clamp((recorded_at - window_start) / 300s, 0, 1)
 ```
 
-Car đủ 5 driver có thể publish dù bike thiếu, và ngược lại. Loại xe thiếu dữ liệu giữ state cũ, được đánh dấu `data_sufficient=0` và chuyển sang fallback riêng.
+Observation đầu window có trọng số gần `1`, observation cuối window gần `2`. Mỗi observation cộng trực tiếp:
 
-Tổng tải 35.000 GPS point/s không chứng minh mọi segment đều đạt ngưỡng. Coverage phải được đo bằng replay matched data theo thành phố, road class, khung giờ và loại xe.
+```text
+weighted_ratio_sum += ratio × time_weight
+total_weight       += time_weight
 
-## 7. Trạng thái
+measured_ratio = weighted_ratio_sum / total_weight
+score          = 1 - measured_ratio
+```
 
-| Ratio | Status |
+Trọng số duy nhất trong phép average là thời gian. `driver_count` không nhân vào `score` và không làm thay đổi severity. Distinct driver được đếm chính xác đến 20 trong accumulator; trên ngưỡng đó dùng ước lượng HLL.
+
+`current_speed = measured_ratio × reference_speed`.
+
+## Đủ dữ liệu và phân loại
+
+Mỗi vehicle type chỉ công bố measurement mới khi:
+
+```text
+driver_count >= 5
+```
+
+Ngưỡng áp dụng trên `score = 1 - measured_ratio`:
+
+| Score | Status |
 |---:|---|
-| `>= 0.7` | `FREE` |
-| `>= 0.5` và `< 0.7` | `MODERATE` |
-| `>= 0.2` và `< 0.5` | `SLOW` |
-| `< 0.2` | `CONGESTED` |
+| `<= 0.30` | `FREE` |
+| `> 0.30` và `<= 0.50` | `MODERATE` |
+| `> 0.50` và `<= 0.80` | `SLOW` |
+| `> 0.80` | `CONGESTED` |
 
-State machine xác nhận hai tick đã bị bỏ. Mỗi kết quả car/bike đủ dữ liệu được publish trực tiếp tại tick 5 phút. Không còn trạng thái overall trộn hai loại xe.
+Ví dụ mọi xe đều đứng: khi đủ ít nhất 5 driver, `measured_ratio=0`, `score=1` và status là `CONGESTED`. Nhiều driver hơn làm bằng chứng mạnh hơn nhưng không thay đổi status.
 
-## 8. Fallback
+## Rolling window, publish và fallback
 
-Fallback được scheduler riêng kiểm tra mỗi phút:
+Worker đọc Kafka liên tục và final theo mốc event-time cộng grace 90 giây:
 
 ```text
-0:00–5:59 → giữ trạng thái đủ dữ liệu gần nhất
-6:00       → hạ một bậc
-9:00       → hạ thêm một bậc
-12:00      → hạ thêm một bậc nếu có thể
+window_id    = floor(recorded_at / 5 phút)
+window_end   = window_start + 5 phút
+final_at     = window_end + 90 giây
 ```
 
-Ví dụ cho từng loại xe: `CONGESTED → SLOW → MODERATE → FREE`. `FREE` với `data_sufficient=0` là trạng thái fallback, không phải một measurement mới chứng minh đường thông thoáng. Fallback của bike không thay đổi state car và ngược lại.
+Observation đến trong grace vẫn được cộng vào window gốc. Observation của window đã final bị bỏ, không chuyển sang window sau. Kafka safe-offset frontier luôn nằm trước observation đầu tiên của accumulator chưa final; restart sẽ replay để dựng lại state RAM còn mở.
 
-## 9. Output Tile38
+Khi một vehicle type không còn đủ 5 driver, state gần nhất được đánh dấu `data_sufficient=0`. Fallback được kiểm tra mỗi phút: giữ nguyên đến `5:59`, hạ một bậc ở phút 6, rồi hạ tiếp mỗi 3 phút cho tới `FREE`. Car và bike fallback độc lập.
 
-Đủ dữ liệu:
+## Output Tile38
+
+Hợp đồng field hiện có được giữ nguyên:
 
 ```text
-car_traffic_status hoặc bike_traffic_status
-{type}_raw_traffic_status, {type}_data_sufficient=1
-{type}_ratio, {type}_score, {type}_sample_count, {type}_driver_count
+{type}_traffic_status, {type}_raw_traffic_status
+{type}_data_sufficient
+{type}_current_speed, {type}_reference_speed
+{type}_ratio, {type}_score
+{type}_sample_count, {type}_driver_count
 window_started_at, window_ended_at
 window_seconds=300, update_interval_seconds=300
-last_sufficient_at, fallback_step=0, updated_at
+aggregation_method=5m_event_time_weighted_ratio_average
+last_sufficient_at, fallback_step, updated_at
 ```
 
-Các field overall/candidate cũ được dọn khi worker ghi lại edge. Traffic API chỉ đọc prefix của `vehicle_type` được yêu cầu. Loại thiếu dữ liệu giữ `{type}_traffic_status`, `{type}_data_sufficient=0`, `{type}_last_sufficient_at` và `{type}_fallback_step`; delay chung là `360s`, step interval `180s`.
+## Giới hạn và kiểm chứng
 
-## 10. Chịu tải
+- `driver_count` chính xác đến 20 và là ước lượng HLL khi lớn hơn 20.
+- Bloom filter có xác suất false-positive nhỏ: trong bucket quá đông, một observation hợp lệ có thể bị xem là trùng. Kafka replay sau restart không nhân đôi state vì aggregate RAM được dựng lại từ đầu.
+- Không có luật riêng phân biệt bệnh viện với đèn đỏ khi cả hai vẫn là `IN TRIP`; cần replay thực tế trước khi thêm POI hoặc traversal theo hướng rẽ.
+- Cần đo coverage đủ 5 driver, sai số HLL, status confusion matrix, peak RAM/CPU/GC, Kafka lag và Tile38 latency dưới tải thật.
 
-Bucket speed sample vẫn nằm trong RAM trong lookback 5 phút. Representation hiện tại được tối ưu nhưng không thay đổi rolling-window hay kết quả:
-
-```text
-Trước:
-samplesByDriver[driver] → []{float64 speed, time.Time recordedAt}
-seenByDriver[driver]    → map[unix_nano]struct{}
-
-Sau:
-samplesByDriver[driver] → []{float64 speed, int64 recordedAtUnixNano}
-```
-
-Timestamp của mỗi driver được giữ theo thứ tự. Trường hợp phổ biến timestamp tăng dần dùng fast append. Dữ liệu out-of-order được chèn bằng binary search; timestamp trùng bị loại tại chính slice nên không cần hash map thứ hai. Prune 5 phút so sánh trực tiếp `int64` và compact slice tại chỗ.
-
-Thay đổi này giữ nguyên khóa chống trùng, hỗ trợ out-of-order, median và schema Tile38. Payload một sample giảm từ `float64 + time.Time` xuống hai số 64-bit, đồng thời loại bỏ allocation/map entry timestamp theo từng tài xế. Benchmark 6 triệu observation giảm peak working set `62,69%`, từ `3.783,29 MiB` xuống `1.411,38 MiB`.
-
-Trade-off: chèn một timestamp cũ cần dịch phần sau của slice, O(n). Trace GPS bình thường gần như tăng dần nên đi fast path O(1); nếu upstream tạo lượng out-of-order lớn cần đo riêng metric và CPU.
-
-Phần Kafka chờ commit chỉ giữ record có offset cao nhất trên mỗi topic-partition, trong khi metric vẫn đếm tổng record đã xử lý. Điều này loại bỏ phần tăng RAM tuyến tính do giữ mọi con trỏ Kafka suốt 5 phút.
-
-## 11. Kiểm chứng
-
-Unit test bao phủ rolling prune 5 phút, ngưỡng 5 driver độc lập, median theo driver, car đủ/bike thiếu, fallback không ghi đè chéo, các mốc `5:59/6:00/8:59/9:00/12:00` và offset Kafka theo partition.
-
-Trước production vẫn phải replay/dry-run để báo:
-
-- Tổng observation đọc, hợp lệ, trùng và được dùng.
-- Coverage đủ/thiếu 5 driver cho từng vehicle type theo segment và khung giờ.
-- Sai số speed/ratio và confusion matrix status so với ground truth.
-- Kafka lag, peak RAM, CPU, GC, Tile38 latency/failure.
-- Độ ổn định trạng thái giữa các lần publish 5 phút.
+Unit test bao phủ time-weighted average, severity không phụ thuộc driver count, rolling prune, car/bike độc lập, minimum driver, fallback và hợp đồng Tile38.

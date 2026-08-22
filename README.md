@@ -11,7 +11,7 @@ GPS CSV
 → Kafka gps.raw.v2
 → GraphHopper map matching (car hoặc motorcycle profile)
 → Kafka gps.matched.v2
-→ rolling lookback congestion: giữ dữ liệu 5 phút gần nhất, tính mỗi 5 phút
+→ congestion event-time: accumulator 5 phút, grace 90 giây, final-only
 → car và bike tính độc lập; mỗi loại cần ít nhất 5 tài xế
 → cập nhật field của graph edge trong Tile38
 → Traffic API
@@ -95,7 +95,7 @@ Không chạy performance chỉ với base Compose nếu không muốn ghi traff
 - GraphHopper dùng profile riêng cho car/motorcycle và tôn trọng access của từng loại xe.
 - `MATCHED`, `FILTERED`, `UNMATCHED` đã đi xuyên GraphHopper → Go → Kafka → màn hình E2E.
 - Điểm `FILTERED` có thể được khôi phục traversal từ transition HMM và vẫn dùng cho congestion.
-- Congestion có cold-start theo road class, tách car/bike, median speed, 4 mức màu và ngưỡng tối thiểu 5 driver.
+- Congestion có cold-start theo road class, tách car/bike, time-weighted average ratio, 4 mức màu và ngưỡng tối thiểu 5 driver.
 - Congestion giữ dữ liệu 5 phút gần nhất, tính mỗi 5 phút; car và bike được tính/publish hoàn toàn độc lập với ngưỡng 5 tài xế cho từng loại.
 - Traffic overlay dùng PMTiles, lọc road class theo zoom và query Traffic API theo các traversal đang thấy.
 - Backend giữ trạng thái khi thiếu driver trong 6 phút, hạ bậc đầu tiên, rồi cứ 3 phút hạ thêm một bậc tới `FREE`; UI chỉ hiển thị Tile38.

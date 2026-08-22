@@ -2,7 +2,7 @@ export type SimulatorScenario = "normal" | "rush_hour" | "stop_go" | "realistic"
 export type SimulatorRunStatus = "running" | "completed" | "failed" | "stopped"
 
 export type SimulatorRunInput = {
-  city: "hanoi"
+  city: "hanoi" | "hochiminh" | "all"
   driver_count: number
   duration_seconds: number
   requests_per_minute: number

@@ -15,10 +15,12 @@ import (
 )
 
 const (
-	defaultE2EDriverCount = 5
-	maxE2EDriverCount     = 20
-	maxE2ESamples         = 12
-	e2eRunLifetime        = 30 * time.Minute
+	defaultE2EDriverCount           = 5
+	maxE2EDriverCount               = 20
+	maxE2ESamples                   = 12
+	maxE2EDebugDecisions            = 200
+	e2eCongestionMinimumDriverCount = 5
+	e2eRunLifetime                  = 30 * time.Minute
 )
 
 type E2ETestHandler struct {
@@ -37,28 +39,33 @@ type E2ETestHandler struct {
 }
 
 type e2eRun struct {
-	id                   string
-	city                 string
-	collection           string
-	startedAt            time.Time
-	driverCount          int
-	driverIDs            []string
-	expectedTraversalKey *int64
-	sourceRows           int
-	validSourceRows      int
-	rejectedRows         int
-	eventTimeShift       time.Duration
-	uploadedRows         int
-	rawPublished         int
-	rawPublishFailed     int
-	traceCount           int
-	droppedTraceCount    int
-	matchedMessages      int
-	matchedPointCount    int
-	rawSamples           []location.CanonicalEvent
-	matchedSamples       []location.MatchedObservation
-	traversalCounts      map[int64]int
-	stationaryCounts     map[int64]int
+	id                    string
+	city                  string
+	collection            string
+	startedAt             time.Time
+	driverCount           int
+	preserveSourceDrivers bool
+	driverIDs             []string
+	vehicleTypes          []string
+	expectedTraversalKey  *int64
+	sourceRows            int
+	validSourceRows       int
+	rejectedRows          int
+	eventTimeShift        time.Duration
+	uploadedRows          int
+	expectedMatchedRows   int
+	rawPublished          int
+	rawPublishFailed      int
+	traceCount            int
+	droppedTraceCount     int
+	droppedPointCount     int
+	matchedMessages       int
+	matchedPointCount     int
+	rawSamples            []location.CanonicalEvent
+	matchedSamples        []location.MatchedObservation
+	traversalCounts       map[int64]int
+	stationaryCounts      map[int64]int
+	inputDecisions        []location.CSVDecision
 }
 
 type E2ERunResponse struct {
@@ -68,7 +75,12 @@ type E2ERunResponse struct {
 	DriverIDs  []string           `json:"driver_ids"`
 	Stages     []E2EStageResponse `json:"stages"`
 	Tile38     map[string]any     `json:"tile38,omitempty"`
+	DebugTrace *E2EDebugTrace     `json:"debug_trace,omitempty"`
 	NextPollMS int64              `json:"next_poll_ms,omitempty"`
+}
+
+type E2EDebugTrace struct {
+	InputDecisions []location.CSVDecision `json:"input_decisions"`
 }
 
 type E2EStageResponse struct {
@@ -116,6 +128,11 @@ func (handler *E2ETestHandler) CreateRun(responseWriter http.ResponseWriter, req
 		writeJSON(responseWriter, http.StatusBadRequest, ErrorResponse{Code: "invalid_driver_count", Message: err.Error()})
 		return
 	}
+	preserveSourceDrivers, err := queryBool(request, "preserve_source_drivers", false)
+	if err != nil {
+		writeJSON(responseWriter, http.StatusBadRequest, ErrorResponse{Code: "invalid_preserve_source_drivers", Message: err.Error()})
+		return
+	}
 	city := strings.TrimSpace(request.URL.Query().Get("city"))
 	if city == "" {
 		city = handler.defaultCity
@@ -133,8 +150,13 @@ func (handler *E2ETestHandler) CreateRun(responseWriter http.ResponseWriter, req
 
 	request.Body = http.MaxBytesReader(responseWriter, request.Body, 10<<20)
 	var sourceEvents []location.CanonicalEvent
-	stats, inputError := location.ProcessCSV(request.Body, func(event location.CanonicalEvent) {
+	var inputDecisions []location.CSVDecision
+	stats, inputError := location.ProcessCSVWithDecisions(request.Body, func(event location.CanonicalEvent) {
 		sourceEvents = append(sourceEvents, event)
+	}, func(decision location.CSVDecision) {
+		if len(inputDecisions) < maxE2EDebugDecisions {
+			inputDecisions = append(inputDecisions, decision)
+		}
 	})
 	if inputError != nil {
 		writeJSON(responseWriter, http.StatusBadRequest, map[string]any{
@@ -151,27 +173,40 @@ func (handler *E2ETestHandler) CreateRun(responseWriter http.ResponseWriter, req
 
 	now := time.Now().UTC()
 	eventTimeShift := rebaseRecordedAt(sourceEvents, now)
-	runID := fmt.Sprintf("e2e-%s-%03d", now.Format("20060102-150405"), handler.sequence.Add(1)%1000)
-	run := &e2eRun{
-		id: runID, city: city, collection: collection, startedAt: now, driverCount: driverCount,
-		expectedTraversalKey: expectedTraversalKey, sourceRows: stats.Received,
-		validSourceRows: len(sourceEvents), rejectedRows: stats.Rejected, eventTimeShift: eventTimeShift,
-		uploadedRows: len(sourceEvents) * driverCount, traversalCounts: make(map[int64]int),
-		stationaryCounts: make(map[int64]int),
-	}
-	events := make([]location.CanonicalEvent, 0, run.uploadedRows)
-	for driverIndex := 1; driverIndex <= driverCount; driverIndex++ {
-		driverID := fmt.Sprintf("%s-d%02d", runID, driverIndex)
-		run.driverIDs = append(run.driverIDs, driverID)
-		for _, sourceEvent := range sourceEvents {
-			event := sourceEvent
-			event.DriverID = driverID
-			events = append(events, event)
-			if len(run.rawSamples) < maxE2ESamples {
-				run.rawSamples = append(run.rawSamples, event)
-			}
+	vehicleTypeSet := make(map[string]struct{}, 2)
+	for _, event := range sourceEvents {
+		if event.VehicleType != nil {
+			vehicleTypeSet[*event.VehicleType] = struct{}{}
 		}
 	}
+	vehicleTypes := make([]string, 0, len(vehicleTypeSet))
+	for vehicleType := range vehicleTypeSet {
+		vehicleTypes = append(vehicleTypes, vehicleType)
+	}
+	sort.Strings(vehicleTypes)
+	runID := fmt.Sprintf("e2e-%s-%03d", now.Format("20060102-150405"), handler.sequence.Add(1)%1000)
+	if preserveSourceDrivers {
+		driverCount = countSourceDrivers(sourceEvents)
+		if driverCount > maxE2EDriverCount {
+			writeJSON(responseWriter, http.StatusBadRequest, ErrorResponse{
+				Code: "too_many_source_drivers", Message: fmt.Sprintf("source CSV must contain at most %d drivers", maxE2EDriverCount),
+			})
+			return
+		}
+	}
+	run := &e2eRun{
+		id: runID, city: city, collection: collection, startedAt: now, driverCount: driverCount,
+		preserveSourceDrivers: preserveSourceDrivers,
+		vehicleTypes:          vehicleTypes,
+		expectedTraversalKey:  expectedTraversalKey, sourceRows: stats.Received,
+		validSourceRows: len(sourceEvents), rejectedRows: stats.Rejected, eventTimeShift: eventTimeShift,
+		traversalCounts:  make(map[int64]int),
+		stationaryCounts: make(map[int64]int),
+		inputDecisions:   inputDecisions,
+	}
+	events := buildE2EEvents(run, sourceEvents, preserveSourceDrivers)
+	run.uploadedRows = len(events)
+	run.expectedMatchedRows = expectedE2EMatchedRows(events)
 	handler.register(run)
 
 	tracker := &e2ePublishTracker{}
@@ -238,11 +273,12 @@ func (handler *E2ETestHandler) Matched(trace location.Trace, observations []loca
 	}
 }
 
-func (handler *E2ETestHandler) Dropped(driverID string, _ int, _ string) {
+func (handler *E2ETestHandler) Dropped(driverID string, pointCount int, _ string) {
 	handler.mu.Lock()
 	defer handler.mu.Unlock()
 	if run := handler.runForDriverLocked(driverID); run != nil {
 		run.droppedTraceCount++
+		run.droppedPointCount += pointCount
 	}
 }
 
@@ -288,10 +324,12 @@ func (handler *E2ETestHandler) snapshot(runID string) E2ERunResponse {
 	}
 	copyRun := *run
 	copyRun.driverIDs = append([]string(nil), run.driverIDs...)
+	copyRun.vehicleTypes = append([]string(nil), run.vehicleTypes...)
 	copyRun.rawSamples = append([]location.CanonicalEvent(nil), run.rawSamples...)
 	copyRun.matchedSamples = append([]location.MatchedObservation(nil), run.matchedSamples...)
 	copyRun.traversalCounts = cloneCounts(run.traversalCounts)
 	copyRun.stationaryCounts = cloneCounts(run.stationaryCounts)
+	copyRun.inputDecisions = append([]location.CSVDecision(nil), run.inputDecisions...)
 	handler.mu.RUnlock()
 
 	traversalKey := copyRun.expectedTraversalKey
@@ -302,9 +340,12 @@ func (handler *E2ETestHandler) snapshot(runID string) E2ERunResponse {
 		}
 	}
 	tileFields, tileFresh := handler.readTile38(copyRun, traversalKey)
-	expectedMessages := copyRun.uploadedRows
-	rawStatus := stageStatus(copyRun.rawPublished, expectedMessages, copyRun.rawPublishFailed > 0)
-	matchedStatus := stageStatus(copyRun.matchedMessages, expectedMessages, false)
+	expectedRawMessages := copyRun.uploadedRows
+	expectedMatchedMessages := copyRun.expectedMatchedRows
+	resolvedMatchingMessages := copyRun.matchedMessages + copyRun.droppedPointCount
+	expectedPublishedMessages := max(0, expectedMatchedMessages-copyRun.droppedPointCount)
+	rawStatus := stageStatus(copyRun.rawPublished, expectedRawMessages, copyRun.rawPublishFailed > 0)
+	matchedStatus := stageStatus(resolvedMatchingMessages, expectedMatchedMessages, false)
 	congestionStatus := "waiting"
 	status := "running"
 	if tileFresh {
@@ -326,28 +367,33 @@ func (handler *E2ETestHandler) snapshot(runID string) E2ERunResponse {
 				"rejected_rows": copyRun.rejectedRows, "driver_count": copyRun.driverCount,
 				"event_time_rebased": true, "event_time_shift_seconds": copyRun.eventTimeShift.Seconds(),
 			}},
-		{Key: "kafka_raw", Title: "2. Kafka gps.raw.v2", Status: rawStatus, Count: copyRun.rawPublished, Expected: expectedMessages,
+		{Key: "kafka_raw", Title: "2. Kafka gps.raw.v2", Status: rawStatus, Count: copyRun.rawPublished, Expected: expectedRawMessages,
 			Description: "CanonicalEvent đã được Kafka xác nhận ghi thành công; đây là đầu vào thật của matcher.",
 			Details:     map[string]any{"publish_failed": copyRun.rawPublishFailed, "samples": copyRun.rawSamples}},
-		{Key: "map_matching", Title: "3. Buffer trace và GraphHopper", Status: matchedStatus, Count: copyRun.matchedPointCount, Expected: expectedMessages,
+		{Key: "map_matching", Title: "3. Buffer trace và GraphHopper", Status: matchedStatus, Count: resolvedMatchingMessages, Expected: expectedMatchedMessages,
 			Description: "Matcher gom điểm theo driver, giữ overlap, gọi GraphHopper và áp dụng stationary anchor khi đủ điều kiện.",
-			Details:     map[string]any{"trace_count": copyRun.traceCount, "dropped_trace_count": copyRun.droppedTraceCount, "matched_points": copyRun.matchedPointCount}},
-		{Key: "kafka_matched", Title: "4. Kafka gps.matched.v2", Status: matchedStatus, Count: copyRun.matchedMessages, Expected: expectedMessages,
+			Details: map[string]any{
+				"trace_count": copyRun.traceCount, "dropped_trace_count": copyRun.droppedTraceCount,
+				"dropped_point_count": copyRun.droppedPointCount, "matched_points": copyRun.matchedPointCount,
+			}},
+		{Key: "kafka_matched", Title: "4. Kafka gps.matched.v2", Status: matchedStatus, Count: copyRun.matchedMessages, Expected: expectedPublishedMessages,
 			Description: "Chỉ tăng bộ đếm sau khi ProduceSync ghi MatchedObservation thành công.",
 			Details:     map[string]any{"samples": copyRun.matchedSamples, "traversals": keyDetails}},
 		{Key: "congestion", Title: "5. Cửa sổ tính tắc nghẽn", Status: congestionStatus,
-			Description: fmt.Sprintf("Consumer dùng rolling lookback %s, cập nhật mỗi %s và cần tối thiểu 5 driver để kết luận.", handler.congestionWindow, handler.updateInterval),
+			Description: fmt.Sprintf("Consumer dùng event-time window %s, final sau grace 90s, nhịp %s và cần tối thiểu 5 driver để kết luận.", handler.congestionWindow, handler.updateInterval),
 			Details: map[string]any{
 				"minimum_driver_count": 5, "window_seconds": int(handler.congestionWindow.Seconds()),
 				"update_interval_seconds": int(handler.updateInterval.Seconds()),
-				"aggregation_method":      "median_per_driver_then_median",
+				"aggregation_method":      "5m_event_time_weighted_ratio_average",
+				"vehicle_types":           copyRun.vehicleTypes,
 			}},
 		{Key: "tile38", Title: "6. Tile38 traffic fields", Status: congestionStatus,
 			Description: "Hoàn thành khi object đúng traversal có updated_at mới hơn lúc run bắt đầu.", Details: tileFields},
 	}
 	return E2ERunResponse{
 		RunID: copyRun.id, Status: status, StartedAt: copyRun.startedAt, DriverIDs: copyRun.driverIDs,
-		Stages: stages, Tile38: tileFields, NextPollMS: 2000,
+		Stages: stages, Tile38: tileFields,
+		DebugTrace: &E2EDebugTrace{InputDecisions: copyRun.inputDecisions}, NextPollMS: 2000,
 	}
 }
 
@@ -392,7 +438,21 @@ func (handler *E2ETestHandler) readTile38(run e2eRun, traversalKey *int64) (map[
 	fields["collection"] = run.collection
 	updatedAt := numberAsInt64(fields["updated_at"])
 	driverCount := numberAsInt64(fields["driver_count"])
-	return fields, updatedAt >= run.startedAt.UnixMilli() && driverCount >= int64(run.driverCount)
+	if updatedAt >= run.startedAt.UnixMilli() && driverCount >= int64(run.driverCount) {
+		return fields, true
+	}
+	for _, vehicleType := range run.vehicleTypes {
+		vehicleUpdatedAt := numberAsInt64(fields[vehicleType+"_updated_at"])
+		vehicleDriverCount := numberAsInt64(fields[vehicleType+"_driver_count"])
+		requiredDriverCount := run.driverCount
+		if run.preserveSourceDrivers && requiredDriverCount > e2eCongestionMinimumDriverCount {
+			requiredDriverCount = e2eCongestionMinimumDriverCount
+		}
+		if vehicleUpdatedAt >= run.startedAt.UnixMilli() && vehicleDriverCount >= int64(requiredDriverCount) {
+			return fields, true
+		}
+	}
+	return fields, false
 }
 
 func queryInt(request *http.Request, name string, fallback, minimum, maximum int) (int, error) {
@@ -405,6 +465,73 @@ func queryInt(request *http.Request, name string, fallback, minimum, maximum int
 		return 0, fmt.Errorf("%s must be between %d and %d", name, minimum, maximum)
 	}
 	return value, nil
+}
+
+func queryBool(request *http.Request, name string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(request.URL.Query().Get(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
+	return value, nil
+}
+
+func countSourceDrivers(events []location.CanonicalEvent) int {
+	driverIDs := make(map[string]struct{}, len(events))
+	for _, event := range events {
+		driverIDs[event.DriverID] = struct{}{}
+	}
+	return len(driverIDs)
+}
+
+func expectedE2EMatchedRows(events []location.CanonicalEvent) int {
+	count := 0
+	for _, event := range events {
+		if event.MatchingCandidate {
+			count++
+		}
+	}
+	return count
+}
+
+func buildE2EEvents(run *e2eRun, sourceEvents []location.CanonicalEvent, preserveSourceDrivers bool) []location.CanonicalEvent {
+	if !preserveSourceDrivers {
+		events := make([]location.CanonicalEvent, 0, len(sourceEvents)*run.driverCount)
+		for driverIndex := 1; driverIndex <= run.driverCount; driverIndex++ {
+			driverID := fmt.Sprintf("%s-d%02d", run.id, driverIndex)
+			run.driverIDs = append(run.driverIDs, driverID)
+			for _, sourceEvent := range sourceEvents {
+				event := sourceEvent
+				event.DriverID = driverID
+				events = append(events, event)
+				if len(run.rawSamples) < maxE2ESamples {
+					run.rawSamples = append(run.rawSamples, event)
+				}
+			}
+		}
+		return events
+	}
+
+	driverIDs := make(map[string]string, run.driverCount)
+	events := make([]location.CanonicalEvent, 0, len(sourceEvents))
+	for _, sourceEvent := range sourceEvents {
+		driverID, ok := driverIDs[sourceEvent.DriverID]
+		if !ok {
+			driverID = sourceEvent.DriverID
+			driverIDs[sourceEvent.DriverID] = driverID
+			run.driverIDs = append(run.driverIDs, driverID)
+		}
+		event := sourceEvent
+		event.DriverID = driverID
+		events = append(events, event)
+		if len(run.rawSamples) < maxE2ESamples {
+			run.rawSamples = append(run.rawSamples, event)
+		}
+	}
+	return events
 }
 
 func optionalInt64(raw string) (*int64, error) {

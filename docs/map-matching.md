@@ -39,7 +39,11 @@ GraphHopper không nearest toàn bản đồ và không copy mù edge trước �
 
 GPS tốc độ `0` không bị loại. Location Service giữ một anchor gần nhất của driver và có thể carry-forward traversal cho trace đứng yên/gần anchor theo bán kính cấu hình. Cơ chế này nhằm giữ đèn đỏ và ùn tắc thật, đồng thời trace vẫn dùng overlap để giảm đứt đoạn giữa các batch.
 
+Trước buffer trace có TripGate riêng theo driver. `ONLINE` không vào GraphHopper. `IN TRIP` đầu tiên mở `PENDING_START`; gate thành `ACTIVE` sau hai tick từ `2m/s`, dịch chuyển `10m`, hoặc chờ đủ `30s`. Khi ACTIVE bắt đầu đứng, point được giữ tối đa `60s`: chạy tiếp trong `IN TRIP` thì trả lại trace để giữ đèn đỏ/ùn tắc; chuyển `ONLINE` thì bỏ phần đứng trả khách, terminal flush phần trước và xóa overlap/anchor. State transition được lưu trong compacted topic `driver.trip-gate.v1`.
+
 Buffer flush theo mốc 30 giây của từng driver, cần tối thiểu 5 điểm mới, và defer 2 điểm cuối làm ngữ cảnh tương lai. Ví dụ, match `[1 2 3 4 5 | 6 7]` chỉ publish `1–5`; `6–7` được rematch cùng dữ liệu mới ở lượt sau rồi mới publish. Nếu trip kết thúc hoặc gap vượt 20 giây trước khi có đủ dữ liệu mới, kết quả đã cache của `6–7` vẫn được publish đúng một lần. Nếu chưa đủ 5 điểm mới tại mốc 30 giây thì giữ nguyên buffer tới mốc kế tiếp.
+
+Raw Kafka offset dùng safe commit frontier theo từng partition. GPS còn nằm trong `PENDING_START`, `pendingStop`, trace hoặc lookahead vẫn khóa offset; matcher chỉ commit đến ngay trước GPS chưa hoàn tất sớm nhất. Offset chỉ được mở sau khi observation đã publish hoặc GPS bị loại có chủ đích. Khi restart chồng lên source offset của TripGate state đã restore, gate bỏ state RAM đó và dựng lại từ raw replay để không bỏ mất buffer.
 
 Thiết kế "buffer mục tiêu 8 điểm, gửi ngay khi đủ" trước đây đã bị loại bỏ: so sánh match thật giữa trace 5 điểm và 8 điểm trên cùng case (kể cả case khó dưới cầu vượt có nhiễu) cho kết quả route giống nhau — 8 điểm không chính xác hơn 5 điểm. Vấn đề thật chỉ xảy ra khi điểm cuối cùng của trace rơi đúng vị trí nhạy cảm (gần rẽ/giao lộ chồng lấn), và lỗi này xảy ra như nhau ở cả 5 và 8 điểm. Overlap 2 (thay vì 1 trước đây) là cơ chế thực sự sửa được lỗi này, xem bảng case bên dưới.
 

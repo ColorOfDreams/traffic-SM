@@ -26,7 +26,7 @@ function Metric({ label, value }: { label: string; value: string }) {
   )
 }
 
-export function CongestionPage() {
+export function CongestionPage({ embedded = false }: { embedded?: boolean }) {
   const [city, setCity] = useState<CityId>("hanoi")
   const [sourceStart, setSourceStart] = useState("2026-07-23T08:28:00")
   const [durationSeconds, setDurationSeconds] = useState(300)
@@ -92,13 +92,15 @@ export function CongestionPage() {
 
   const progress = run?.progress
   return (
-    <main className="relative h-dvh w-full overflow-hidden bg-background">
+    <main className={`relative w-full overflow-hidden bg-background ${embedded ? "h-full" : "h-dvh"}`}>
       <MapCanvas city={city} mapMatchResult={null} showGraph={false} showTrafficDetails trafficRefreshToken={run?.status ?? null} />
       <CitySwitcher city={city} onChange={setCity} />
 
-      <a href="/matching" className="absolute left-4 top-4 z-20 flex items-center gap-2 rounded-xl border border-white/10 bg-card/90 px-3 py-2 text-sm shadow-xl backdrop-blur-xl hover:bg-accent">
-        <Route size={16} /> Matching
-      </a>
+      {!embedded ? (
+        <a href="/matching" className="absolute left-4 top-4 z-20 flex items-center gap-2 rounded-xl border border-white/10 bg-card/90 px-3 py-2 text-sm shadow-xl backdrop-blur-xl hover:bg-accent">
+          <Route size={16} /> Matching
+        </a>
+      ) : null}
 
       <aside className="absolute bottom-4 right-4 top-20 z-20 w-[360px] overflow-y-auto rounded-2xl border border-white/10 bg-card/95 p-4 shadow-2xl backdrop-blur-xl">
         <div className="flex items-start justify-between gap-3">

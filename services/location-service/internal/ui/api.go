@@ -63,12 +63,53 @@ func NewHandler(config Config) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ui/graph-edges", graphEdges(config))
 	mux.HandleFunc("POST /ui/traffic/query", trafficQuery(config))
+	mux.HandleFunc("POST /ui/input-filter/preview", inputFilterPreview())
 	mux.HandleFunc("POST /ui/map-match/graphhopper", graphHopperMapMatch(config.Matcher))
 	if config.E2ETest != nil {
 		mux.HandleFunc("POST /ui/e2e-test/runs", config.E2ETest.CreateRun)
 		mux.HandleFunc("GET /ui/e2e-test/runs/{runID}", config.E2ETest.GetRun)
 	}
 	return mux
+}
+
+func inputFilterPreview() http.HandlerFunc {
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		request.Body = http.MaxBytesReader(responseWriter, request.Body, 1<<20)
+		decisions := make([]location.CSVDecision, 0)
+		matchingCandidates := 0
+		lifecycleControls := 0
+		stats, inputError := location.ProcessCSVWithDecisions(
+			request.Body,
+			func(location.CanonicalEvent) {},
+			func(decision location.CSVDecision) {
+				decisions = append(decisions, decision)
+				if decision.Event != nil && decision.Event.MatchingCandidate {
+					matchingCandidates++
+				}
+				if decision.Event != nil && decision.Event.LifecycleControl {
+					lifecycleControls++
+				}
+			},
+		)
+		if inputError != nil {
+			writeJSON(responseWriter, http.StatusBadRequest, map[string]any{
+				"code": inputError.Code, "message": inputError.Message, "row": inputError.Row,
+			})
+			return
+		}
+		writeJSON(responseWriter, http.StatusOK, InputFilterPreviewResponse{
+			Stats: InputFilterPreviewStats{
+				Received:                   stats.Received,
+				Accepted:                   stats.Received - stats.Filtered - stats.Rejected,
+				MatchingCandidates:         matchingCandidates,
+				LifecycleControls:          lifecycleControls,
+				Filtered:                   stats.Filtered,
+				Rejected:                   stats.Rejected,
+				FilteredHorizontalAccuracy: stats.FilteredHorizontalAccuracy,
+			},
+			Decisions: decisions,
+		})
+	}
 }
 
 func graphHopperMapMatch(matcher PreviewMatcher) http.HandlerFunc {

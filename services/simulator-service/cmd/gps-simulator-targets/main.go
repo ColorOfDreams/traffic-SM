@@ -133,8 +133,8 @@ func readRoutePool(path string) (routes.Pool, error) {
 	if err := decoder.Decode(&pool); err != nil {
 		return routes.Pool{}, fmt.Errorf("decode route pool: %w", err)
 	}
-	if pool.City != "hanoi" {
-		return routes.Pool{}, errors.New("route pool city must be hanoi")
+	if pool.City != "hanoi" && pool.City != "hochiminh" && pool.City != "all" {
+		return routes.Pool{}, errors.New("route pool city must be hanoi, hochiminh, or all")
 	}
 	return pool, nil
 }

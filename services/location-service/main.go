@@ -54,6 +54,11 @@ func run() error {
 	performanceMetrics.ConfigureRuntime(
 		config.Congestion.Window, config.Congestion.UpdateInterval, config.EnableDemoControls,
 	)
+	tripGateStore, err := location.RestoreTripGateStore(ctx, config.Brokers, config.Match.GateStateTopic)
+	if err != nil {
+		return fmt.Errorf("restore trip gate state: %w", err)
+	}
+	config.Match.GateStore = tripGateStore
 	workerErrors := make(chan error, 1)
 	congestionWorkers := make([]*location.Congestion, 0, config.CongestionCount)
 

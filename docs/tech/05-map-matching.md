@@ -4,7 +4,7 @@ Chi tiết đầy đủ (thiết kế trace/overlap, road class, case đã test,
 
 ## Input
 
-Kafka `gps.raw.v2`, consumer group `location-map-matching-raw-v2` (`internal/location/match.go:104-105`), gom theo `driver_id` thành `Trace`.
+Kafka `gps.raw.v2`, consumer group `location-map-matching-raw-v2`, keyed theo `driver_id`. TripGate dùng `ONLINE` làm control event; chỉ point `IN TRIP` sau khi gate thành `ACTIVE` mới được gom thành `Trace`.
 
 ## Xử lý — tham số hiện tại (`docker-compose.yml`, service `location-service`)
 
@@ -20,6 +20,18 @@ GRAPHHOPPER_TIMEOUT        = 5s
 ```
 
 Điểm tối thiểu để một trace được match tại mốc flush: 5 điểm mới (nếu chưa đủ, giữ nguyên buffer, đợi mốc 30s kế tiếp — hiệu lực window driver đó giãn ra 60s, không ảnh hưởng driver khác).
+
+TripGate chạy trước trace:
+
+```text
+ONLINE --(nhận IN TRIP)--> PENDING_START
+PENDING_START → ACTIVE khi 2 tick >=2m/s, displacement >=10m hoặc đã chờ 30s
+ACTIVE + stop → giữ tối đa 60s
+stop + IN TRIP chạy tiếp → trả stop points vào trace
+stop + ONLINE → bỏ stop points, terminal flush và xóa overlap/anchor
+```
+
+Transition được ghi đồng bộ vào `driver.trip-gate.v1`. Raw offset dùng safe commit frontier theo partition: mọi GPS còn trong TripGate, trace hoặc lookahead chặn commit cho tới khi đã publish hoặc bị loại có chủ đích. Nếu restart làm raw replay chồng lên checkpoint TripGate, state được dựng lại từ raw thay vì skip record. Runtime là at-least-once, chưa phải Kafka transaction exactly-once.
 
 Gọi GraphHopper qua `internal/graphhopper/client.go`, endpoint `GRAPHHOPPER_URLS` (2 replica: `graphhopper-1:8989`, `graphhopper-2:8989`), profile theo vehicle type: `car` → `GRAPHHOPPER_CAR_PROFILE=car`, `bike` → `GRAPHHOPPER_MOTORCYCLE_PROFILE=motorcycle`.
 

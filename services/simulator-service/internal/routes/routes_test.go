@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,6 +65,32 @@ func TestHanoiRejectsNonClosedRoundTrip(t *testing.T) {
 	}
 	if _, err := provider.Hanoi(context.Background(), 1); err == nil {
 		t.Fatal("expected non-closed route error")
+	}
+}
+
+func TestCityBuildsAndCachesHoChiMinhSeparately(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(response, `{"paths":[{"distance":5000,"time":450000,"points":{"type":"LineString","coordinates":[[106.71,10.80],[106.72,10.81],[106.71,10.80]]}}]}`)
+	}))
+	defer server.Close()
+	provider, err := NewProvider([]string{server.URL}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := provider.City(context.Background(), "hochiminh", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool.City != "hochiminh" || len(pool.Routes) != 2 || !strings.HasPrefix(pool.Routes[0].ID, "hochiminh-") {
+		t.Fatalf("unexpected Ho Chi Minh pool: %+v", pool)
+	}
+	if _, err := provider.City(context.Background(), "hochiminh", 1); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("requests=%d, want one car and one bike route before cache reuse", requests.Load())
 	}
 }
 

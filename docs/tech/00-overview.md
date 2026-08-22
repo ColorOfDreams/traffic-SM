@@ -27,11 +27,10 @@ Nguồn GPS
 → trace theo driver + GraphHopper
 → MatchedObservation
 → Kafka gps.matched.v2, key=graph_version:traversal_key
-→ rolling lookback: giữ dữ liệu recorded_at trong 5 phút gần nhất
-→ median speed từng driver
-→ driver_ratio theo reference speed của loại xe
+→ accumulator theo tumbling event-time window 5 phút
+→ time weight theo từng recorded_at, gần 1–2; grace 90 giây
 → mỗi vehicle type yêu cầu ≥5 driver và publish độc lập
-→ median toàn bộ driver_ratio
+→ time-weighted average ratio; driver count không đổi severity
 → trạng thái FREE/MODERATE/SLOW/CONGESTED
 → Tile38
 → Traffic API/UI/routing
@@ -41,8 +40,8 @@ Sequence diagram: [07-sequence-diagrams.md](07-sequence-diagrams.md). HLD diagra
 
 ## Các quyết định chính
 
-- Congestion dùng rolling lookback 5 phút và chỉ tính mỗi 5 phút, không còn nhịp chồng lấn 60 giây.
-- Mỗi tài xế chỉ có một phiếu đại diện trên mỗi segment trong một cửa sổ.
+- Congestion dùng tumbling event-time window 5 phút, grace 90 giây và final-only.
+- Mỗi observation hợp lệ đóng góp một mẫu; tần suất gửi khác nhau giữa driver là điểm cần đo bằng replay.
 - Car và bike có measurement riêng; loại nào có ít nhất 5 driver thì loại đó được publish.
 - Công bố tối đa một measurement cho một segment trong mỗi cửa sổ 5 phút.
 - Bỏ state machine xác nhận hai tick; nếu giữ nó, thay đổi có thể bị trễ gần 10 phút.
@@ -51,7 +50,7 @@ Sequence diagram: [07-sequence-diagrams.md](07-sequence-diagrams.md). HLD diagra
 ## Lý do chọn 5 phút
 
 - Tăng khả năng tích lũy đủ tài xế trên segment.
-- Median ít bị một vài xe dừng bất thường chi phối.
+- Cửa sổ 5 phút làm mượt biến động tức thời; dữ liệu mới có trọng số cao hơn vừa phải.
 - Giới hạn tần suất tác động đến routing/ETA còn tối đa một lần mỗi 5 phút.
 - Mỗi observation chỉ được tổng hợp một lần thay vì bị tính lại ở nhiều rolling tick.
 - Giảm số chu kỳ tính và ghi Tile38 so với kiến trúc cũ `3m/60s`.

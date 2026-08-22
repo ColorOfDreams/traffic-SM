@@ -17,7 +17,32 @@ export type E2ERun = {
   driver_ids: string[]
   stages: E2EStage[]
   tile38?: Record<string, unknown>
+  debug_trace?: {
+    input_decisions: E2EInputDecision[]
+  }
   next_poll_ms?: number
+}
+
+export type E2EInputDecision = {
+  row: number
+  decision: "accepted" | "filtered" | "rejected"
+  reason: string
+  event?: {
+    driver_id: string
+    lat: number
+    lng: number
+    horizontal_acc: number
+    speed?: number | null
+    speed_acc?: number | null
+    vertical_acc?: number | null
+    status: string
+    vehicle_type?: "bike" | "car" | null
+    recorded_at: string
+    matching_candidate: boolean
+    lifecycle_control: boolean
+    speed_observation_candidate: boolean
+    quality_flags?: string[]
+  }
 }
 
 export type CreateE2ERunInput = {
@@ -25,6 +50,7 @@ export type CreateE2ERunInput = {
   city: "hanoi" | "hochiminh"
   driverCount: number
   expectedTraversalKey?: string
+  preserveSourceDrivers?: boolean
 }
 
 async function readResponse(response: Response): Promise<E2ERun> {
@@ -42,6 +68,9 @@ export async function createE2ERun(input: CreateE2ERunInput): Promise<E2ERun> {
   })
   if (input.expectedTraversalKey) {
     query.set("expected_traversal_key", input.expectedTraversalKey)
+  }
+  if (input.preserveSourceDrivers) {
+    query.set("preserve_source_drivers", "true")
   }
   const response = await fetch(`/api/ui/e2e-test/runs?${query}`, {
     method: "POST",

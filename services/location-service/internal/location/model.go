@@ -26,8 +26,10 @@ type CanonicalEvent struct {
 	Distance                  *float64  `json:"distance"`
 	RecordedAt                time.Time `json:"recorded_at"`
 	MatchingCandidate         bool      `json:"matching_candidate"`
+	LifecycleControl          bool      `json:"lifecycle_control"`
 	SpeedObservationCandidate bool      `json:"speed_observation_candidate"`
 	QualityFlags              []string  `json:"quality_flags"`
+	source                    rawSource
 }
 
 type Trace struct {
