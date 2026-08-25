@@ -3,6 +3,7 @@ package location
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -21,6 +22,7 @@ type CongestionConfig struct {
 	Brokers        []string
 	MatchedTopic   string
 	ConsumerGroup  string
+	StartAtLatest  bool
 	Collections    []string
 	Window         time.Duration
 	UpdateInterval time.Duration
@@ -39,19 +41,29 @@ type congestionBucket struct {
 type vehicleCongestionBucket struct {
 	windows        map[int64]*congestionWindowAccumulator
 	referenceSpeed float64
+	roadClass      string
+	roadClassLink  bool
+	parameters     congestionClassParameters
 }
 
 type congestionWindowAccumulator struct {
 	startedAtUnix        int64
-	weightedRatioSum     float64
-	totalWeight          float64
-	drivers              congestionDistinctDrivers
+	drivers              map[string]*congestionDriverVote
 	seen                 congestionObservationBloom
 	sampleCount          int
 	lateEventCount       int
 	source               congestionTopicPartition
 	firstSourceOffset    int64
 	hasFirstSourceOffset bool
+}
+
+type congestionDriverVote struct {
+	blocks []congestionDriverBlockVote
+}
+
+type congestionDriverBlockVote struct {
+	ratioSum  float64
+	pingCount int
 }
 
 type congestionDistinctDrivers struct {
@@ -71,6 +83,10 @@ type vehicleCongestionResult struct {
 	ratio          float64
 	score          float64
 	status         string
+	confidence     string
+	transition     bool
+	blockCount     int
+	minimumDrivers int
 	driverCount    int
 	sampleCount    int
 	lateEventCount int
@@ -81,10 +97,12 @@ type congestionResult struct {
 }
 
 type congestionStatusState struct {
-	publishedStatus string
-	lastSupportedAt time.Time
-	fallbackSteps   int
-	dataSufficient  bool
+	publishedStatus  string
+	lastSupportedAt  time.Time
+	fallbackSteps    int
+	dataSufficient   bool
+	previousRatio    float64
+	hasPreviousRatio bool
 }
 
 type congestionDisplayState struct {
@@ -97,7 +115,8 @@ type congestionTopicPartition struct {
 }
 
 type congestionFlushRequest struct {
-	result chan error
+	result      chan error
+	windowStart *time.Time
 }
 
 type congestionOffsetCommitPlan struct {
@@ -107,16 +126,18 @@ type congestionOffsetCommitPlan struct {
 }
 
 const (
-	congestionRoadClassLinkFactor     = 0.85
-	congestionMinimumDriverCount      = 5
-	congestionFreeRatio               = 0.7
-	congestionModerateRatio           = 0.5
-	congestionSlowRatio               = 0.2
+	congestionRoadClassLinkFactor     = 0.5
 	congestionRatioTolerance          = 1e-9
+	congestionTransitionThreshold     = 0.25
+	congestionTransitionRelative      = 0.35
+	congestionTransitionMinimum       = 0.10
+	congestionTransitionRatioFloor    = 0.20
+	congestionWorseningAlpha          = 0.7
+	congestionRecoveringAlpha         = 0.3
 	congestionFallbackInitialDelay    = 6 * time.Minute
 	congestionFallbackStepInterval    = 3 * time.Minute
 	congestionFallbackCheckInterval   = time.Minute
-	congestionControlPollInterval     = time.Second
+	congestionControlPollInterval     = 250 * time.Millisecond
 	congestionGracePeriod             = 90 * time.Second
 	congestionWindowDuration          = 5 * time.Minute
 	congestionDistinctDriverRegisters = 256
@@ -126,16 +147,25 @@ const (
 )
 
 type congestionColdStartSpeed struct {
-	carKMH  float64
-	bikeKMH float64
+	refKMH             float64
+	blockCount         int
+	confirmationBlocks int
+	minimumDrivers     int
+}
+
+type congestionClassParameters struct {
+	referenceSpeedMPS  float64
+	blockCount         int
+	confirmationBlocks int
+	minimumDrivers     int
 }
 
 var congestionColdStartSpeeds = map[string]congestionColdStartSpeed{
-	"motorway":  {carKMH: 80},
-	"trunk":     {carKMH: 65, bikeKMH: 50},
-	"primary":   {carKMH: 50, bikeKMH: 40},
-	"secondary": {carKMH: 40, bikeKMH: 35},
-	"tertiary":  {carKMH: 35, bikeKMH: 30},
+	"motorway":  {refKMH: 80, blockCount: 4, confirmationBlocks: 1, minimumDrivers: 15},
+	"trunk":     {refKMH: 60, blockCount: 4, confirmationBlocks: 2, minimumDrivers: 15},
+	"primary":   {refKMH: 50, blockCount: 4, confirmationBlocks: 2, minimumDrivers: 15},
+	"secondary": {refKMH: 40, blockCount: 2, confirmationBlocks: 1, minimumDrivers: 8},
+	"tertiary":  {refKMH: 35, blockCount: 1, confirmationBlocks: 0, minimumDrivers: 5},
 }
 
 type Congestion struct {
@@ -163,12 +193,16 @@ func NewCongestion(config CongestionConfig, store TileStore, metrics *Performanc
 	if config.UpdateInterval != config.Window {
 		return nil, fmt.Errorf("congestion update interval must equal the window")
 	}
-	client, err := kgo.NewClient(
+	options := []kgo.Opt{
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.ConsumerGroup(config.ConsumerGroup),
 		kgo.ConsumeTopics(config.MatchedTopic),
 		kgo.DisableAutoCommit(),
-	)
+	}
+	if config.StartAtLatest {
+		options = append(options, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+	}
+	client, err := kgo.NewClient(options...)
 	if err != nil {
 		return nil, err
 	}
@@ -205,8 +239,13 @@ func (congestion *Congestion) Run(ctx context.Context) error {
 		fetches := congestion.client.PollRecords(pollCtx, congestion.pollSize)
 		cancel()
 
-		if err := fetches.Err(); err != nil && ctx.Err() == nil && congestion.currentTime().Before(nextDeadline) {
-			return err
+		if err := fetches.Err(); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				return err
+			}
 		}
 		for _, record := range fetches.Records() {
 			if err := congestion.add(record); err != nil {
@@ -242,7 +281,8 @@ func (congestion *Congestion) Run(ctx context.Context) error {
 }
 
 func (congestion *Congestion) FlushNow(ctx context.Context) error {
-	request := congestionFlushRequest{result: make(chan error, 1)}
+	windowStart := congestion.currentTime().Truncate(congestion.effectiveWindow())
+	request := congestionFlushRequest{result: make(chan error, 1), windowStart: &windowStart}
 	select {
 	case congestion.flushRequests <- request:
 	case <-ctx.Done():
@@ -259,7 +299,12 @@ func (congestion *Congestion) FlushNow(ctx context.Context) error {
 func (congestion *Congestion) flushOnRequest(ctx context.Context) (bool, error) {
 	select {
 	case request := <-congestion.flushRequests:
-		err := congestion.flush(ctx)
+		var err error
+		if request.windowStart != nil {
+			err = congestion.flushWindow(ctx, *request.windowStart, false)
+		} else {
+			err = congestion.flush(ctx)
+		}
 		request.result <- err
 		return true, err
 	default:
@@ -327,14 +372,20 @@ func (congestion *Congestion) add(record *kgo.Record) error {
 		}
 		return nil
 	}
-	referenceSpeed, ok := congestionColdStartReferenceSpeed(
-		observation.VehicleType,
+	parameters, ok := congestionParametersForRoadClass(
 		observation.RoadClass,
 		observation.RoadClassLink,
 	)
 	if !ok {
 		if congestion.metrics != nil {
 			congestion.metrics.congestionIgnoredReferenceSpeed.Add(1)
+		}
+		return nil
+	}
+	referenceSpeed := parameters.referenceSpeedMPS
+	if *observation.Speed <= 0 || *observation.Speed > 1.3*referenceSpeed {
+		if congestion.metrics != nil {
+			congestion.metrics.congestionIgnoredSpeed.Add(1)
 		}
 		return nil
 	}
@@ -361,6 +412,9 @@ func (congestion *Congestion) add(record *kgo.Record) error {
 		vehicleBucket = &vehicleCongestionBucket{
 			windows:        make(map[int64]*congestionWindowAccumulator),
 			referenceSpeed: referenceSpeed,
+			roadClass:      strings.ToLower(strings.TrimSpace(observation.RoadClass)),
+			roadClassLink:  observation.RoadClassLink,
+			parameters:     parameters,
 		}
 		bucket.vehicles[observation.VehicleType] = vehicleBucket
 	} else if math.Abs(vehicleBucket.referenceSpeed-referenceSpeed) > congestionRatioTolerance {
@@ -371,8 +425,13 @@ func (congestion *Congestion) add(record *kgo.Record) error {
 	}
 	accumulator := vehicleBucket.windows[windowStartedAtUnix]
 	if accumulator == nil {
-		accumulator = &congestionWindowAccumulator{startedAtUnix: windowStartedAtUnix}
+		accumulator = &congestionWindowAccumulator{
+			startedAtUnix: windowStartedAtUnix,
+			drivers:       make(map[string]*congestionDriverVote),
+		}
 		vehicleBucket.windows[windowStartedAtUnix] = accumulator
+	} else if accumulator.drivers == nil {
+		accumulator.drivers = make(map[string]*congestionDriverVote)
 	}
 	ratio := min(*observation.Speed/referenceSpeed, 1)
 	observationHash := congestionMixHash(
@@ -381,10 +440,17 @@ func (congestion *Congestion) add(record *kgo.Record) error {
 	if accumulator.seen.SeenOrAdd(observationHash) {
 		return nil
 	}
-	accumulator.drivers.Add(observation.DriverID)
-	weight := congestionObservationTimeWeight(recordedAt, windowStartedAt, windowDuration)
-	accumulator.weightedRatioSum += ratio * weight
-	accumulator.totalWeight += weight
+	driverVote := accumulator.drivers[observation.DriverID]
+	if driverVote == nil {
+		driverVote = &congestionDriverVote{blocks: make([]congestionDriverBlockVote, parameters.blockCount)}
+		accumulator.drivers[observation.DriverID] = driverVote
+	}
+	if len(driverVote.blocks) < parameters.blockCount {
+		driverVote.blocks = append(driverVote.blocks, make([]congestionDriverBlockVote, parameters.blockCount-len(driverVote.blocks))...)
+	}
+	blockIndex := congestionTimestampBlockIndex(recordedAt, windowStartedAt, windowDuration, parameters.blockCount)
+	driverVote.blocks[blockIndex].ratioSum += ratio
+	driverVote.blocks[blockIndex].pingCount++
 	accumulator.sampleCount++
 	if !record.Timestamp.IsZero() && record.Timestamp.After(windowStartedAt.Add(windowDuration)) {
 		accumulator.lateEventCount++
@@ -406,10 +472,16 @@ func (congestion *Congestion) add(record *kgo.Record) error {
 
 // ghi dữ liệu collec tion vào tile38
 func (congestion *Congestion) flush(ctx context.Context) error {
-	startedAt := time.Now()
 	updatedAtTime := congestion.currentTime()
 	windowDuration := congestion.effectiveWindow()
 	windowStart := latestFinalizableCongestionWindowStart(updatedAtTime, windowDuration)
+	return congestion.flushWindow(ctx, windowStart, true)
+}
+
+func (congestion *Congestion) flushWindow(ctx context.Context, windowStart time.Time, finalize bool) error {
+	startedAt := time.Now()
+	updatedAtTime := congestion.currentTime()
+	windowDuration := congestion.effectiveWindow()
 	windowEnd := windowStart.Add(windowDuration)
 	bucketCount := 0
 	committedCount := 0
@@ -427,7 +499,7 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 			congestion.metrics.congestionFlushFailed.Add(1)
 		}
 	}()
-	if windowStart.Unix() > congestion.lastFinalizedWindowStart {
+	if !finalize || windowStart.Unix() > congestion.lastFinalizedWindowStart {
 		keys := make(map[congestionKey]struct{}, len(congestion.buckets)+len(congestion.displayStates))
 		for key := range congestion.buckets {
 			keys[key] = struct{}{}
@@ -437,11 +509,11 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 		}
 		for key := range keys {
 			bucket := congestion.buckets[key]
+			display := congestion.displayStates[key]
 			result := congestionResult{vehicles: make(map[string]vehicleCongestionResult)}
 			if bucket != nil {
-				result = calculateBucketCongestion(bucket, windowStart.Unix())
+				result = calculateBucketCongestion(bucket, windowStart.Unix(), display, windowDuration)
 			}
-			display := congestion.displayStates[key]
 			if display == nil && len(result.vehicles) == 0 {
 				continue
 			}
@@ -475,12 +547,12 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 					"score", "0",
 					"sample_count", "0",
 					"driver_count", "0",
-					"minimum_driver_count", strconv.Itoa(congestionMinimumDriverCount),
+					"minimum_driver_count", "0",
 					"window_seconds", strconv.FormatInt(int64(windowDuration/time.Second), 10),
 					"update_interval_seconds", strconv.FormatInt(int64(congestion.updateInterval/time.Second), 10),
 					"window_started_at", strconv.FormatInt(windowStart.UnixMilli(), 10),
 					"window_ended_at", strconv.FormatInt(windowEnd.UnixMilli(), 10),
-					"aggregation_method", "5m_event_time_weighted_ratio_average",
+					"aggregation_method", "5m_driver_block_transition_asymmetric_smoothing",
 					"late_event_count", strconv.Itoa(lateEventCount),
 					"updated_at", updatedAt,
 					"status_updated_at", "0",
@@ -488,34 +560,33 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 				}
 				for _, vehicleType := range []string{"car", "bike"} {
 					vehicleResult, ok := result.vehicles[vehicleType]
-					if !ok || vehicleResult.driverCount < congestionMinimumDriverCount {
+					if !ok || vehicleResult.driverCount < vehicleResult.minimumDrivers {
 						vehicleState := display.vehicles[vehicleType]
+						if !ok && vehicleState != nil && vehicleState.dataSufficient {
+							continue
+						}
 						if vehicleState != nil {
 							vehicleState.dataSufficient = false
-							applyCongestionFallback(vehicleState, updatedAtTime)
 							arguments = append(arguments,
-								vehicleType+"_traffic_status", vehicleState.publishedStatus,
 								vehicleType+"_driver_count", strconv.Itoa(vehicleResult.driverCount),
 								vehicleType+"_sample_count", strconv.Itoa(vehicleResult.sampleCount),
 								vehicleType+"_late_event_count", strconv.Itoa(vehicleResult.lateEventCount),
 								vehicleType+"_data_sufficient", "0",
-								vehicleType+"_fallback_step", strconv.Itoa(vehicleState.fallbackSteps),
+								vehicleType+"_fallback_step", "0",
 								vehicleType+"_last_sufficient_at", strconv.FormatInt(vehicleState.lastSupportedAt.UnixMilli(), 10),
-								vehicleType+"_status_updated_at", updatedAt,
+								vehicleType+"_minimum_driver_count", strconv.Itoa(vehicleResult.minimumDrivers),
+								vehicleType+"_confidence", "none",
 							)
 							continue
-						}
-						for _, field := range []string{
-							"traffic_status", "current_speed", "reference_speed", "ratio", "score",
-							"updated_at", "status_updated_at", "last_sufficient_at",
-							"data_sufficient", "fallback_step", "raw_traffic_status",
-						} {
-							arguments = append(arguments, vehicleType+"_"+field, "0")
 						}
 						arguments = append(arguments,
 							vehicleType+"_sample_count", strconv.Itoa(vehicleResult.sampleCount),
 							vehicleType+"_driver_count", strconv.Itoa(vehicleResult.driverCount),
 							vehicleType+"_late_event_count", strconv.Itoa(vehicleResult.lateEventCount),
+							vehicleType+"_minimum_driver_count", strconv.Itoa(vehicleResult.minimumDrivers),
+							vehicleType+"_confidence", "none",
+							vehicleType+"_data_sufficient", "0",
+							vehicleType+"_fallback_step", "0",
 						)
 						continue
 					}
@@ -525,6 +596,8 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 						display.vehicles[vehicleType] = vehicleState
 					}
 					publishCongestionStatus(vehicleState, vehicleResult.status, updatedAtTime)
+					vehicleState.previousRatio = vehicleResult.ratio
+					vehicleState.hasPreviousRatio = true
 					arguments = append(arguments,
 						vehicleType+"_traffic_status", vehicleState.publishedStatus,
 						vehicleType+"_raw_traffic_status", vehicleResult.status,
@@ -540,6 +613,10 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 						vehicleType+"_data_sufficient", "1",
 						vehicleType+"_fallback_step", "0",
 						vehicleType+"_last_sufficient_at", updatedAt,
+						vehicleType+"_minimum_driver_count", strconv.Itoa(vehicleResult.minimumDrivers),
+						vehicleType+"_confidence", vehicleResult.confidence,
+						vehicleType+"_transition", strconv.FormatBool(vehicleResult.transition),
+						vehicleType+"_block_count", strconv.Itoa(vehicleResult.blockCount),
 					)
 				}
 				_, err := congestion.store.Do(arguments...)
@@ -566,8 +643,10 @@ func (congestion *Congestion) flush(ctx context.Context) error {
 				delete(congestion.displayStates, key)
 			}
 		}
-		congestion.lastFinalizedWindowStart = windowStart.Unix()
-		congestion.removeFinalizedWindows(windowStart.Unix())
+		if finalize {
+			congestion.lastFinalizedWindowStart = windowStart.Unix()
+			congestion.removeFinalizedWindows(windowStart.Unix())
+		}
 	}
 	var err error
 	committedCount, err = congestion.commitSafeOffsets(ctx)
@@ -694,20 +773,6 @@ func (congestion *Congestion) applyFallbackForKey(key congestionKey, now time.Ti
 }
 
 func (congestion *Congestion) flushDueFallbacks(now time.Time) error {
-	for key, display := range congestion.displayStates {
-		if display == nil {
-			continue
-		}
-		if !congestion.applyFallbackForKey(key, now) {
-			continue
-		}
-		if err := congestion.writeFallbackState(key, now); err != nil {
-			return err
-		}
-		if congestion.displayStateIsFree(key) {
-			delete(congestion.displayStates, key)
-		}
-	}
 	return nil
 }
 
@@ -998,70 +1063,265 @@ func isTile38IDNotFound(err error) bool {
 }
 
 // Tính toán congesiton
-func congestionColdStartReferenceSpeed(vehicleType, roadClass string, roadClassLink bool) (float64, bool) {
+func congestionParametersForRoadClass(roadClass string, roadClassLink bool) (congestionClassParameters, bool) {
 	speed, ok := congestionColdStartSpeeds[strings.ToLower(strings.TrimSpace(roadClass))]
 	if !ok {
-		return 0, false
+		return congestionClassParameters{}, false
 	}
-	var speedKMH float64
-	switch vehicleType {
-	case "car":
-		speedKMH = speed.carKMH
-	case "bike":
-		speedKMH = speed.bikeKMH
-	default:
-		return 0, false
-	}
-	if speedKMH <= 0 {
-		return 0, false
-	}
+	speedKMH := speed.refKMH
+	minimumDrivers := speed.minimumDrivers
 	if roadClassLink {
 		speedKMH *= congestionRoadClassLinkFactor
+		minimumDrivers = 5
 	}
-	return speedKMH / 3.6, true
+	if speedKMH <= 0 || speed.blockCount <= 0 || minimumDrivers <= 0 {
+		return congestionClassParameters{}, false
+	}
+	return congestionClassParameters{
+		referenceSpeedMPS:  speedKMH / 3.6,
+		blockCount:         speed.blockCount,
+		confirmationBlocks: speed.confirmationBlocks,
+		minimumDrivers:     minimumDrivers,
+	}, true
 }
 
-func calculateBucketCongestion(bucket *congestionBucket, windowStartedAtUnix int64) congestionResult {
+func congestionColdStartReferenceSpeed(vehicleType, roadClass string, roadClassLink bool) (float64, bool) {
+	parameters, ok := congestionParametersForRoadClass(roadClass, roadClassLink)
+	return parameters.referenceSpeedMPS, ok
+}
+
+func calculateBucketCongestion(
+	bucket *congestionBucket,
+	windowStartedAtUnix int64,
+	display *congestionDisplayState,
+	windowDuration time.Duration,
+) congestionResult {
 	result := congestionResult{vehicles: make(map[string]vehicleCongestionResult)}
 	for _, vehicleType := range []string{"car", "bike"} {
 		vehicleBucket := bucket.vehicles[vehicleType]
 		if vehicleBucket == nil {
 			continue
 		}
+		parameters := vehicleBucket.parameters
+		if parameters.referenceSpeedMPS <= 0 {
+			parameters = congestionClassParameters{
+				referenceSpeedMPS:  vehicleBucket.referenceSpeed,
+				blockCount:         1,
+				confirmationBlocks: 0,
+				minimumDrivers:     5,
+			}
+		}
+		vehicleResult := vehicleCongestionResult{
+			referenceSpeed: vehicleBucket.referenceSpeed,
+			minimumDrivers: parameters.minimumDrivers,
+			blockCount:     parameters.blockCount,
+		}
 		accumulator := vehicleBucket.windows[windowStartedAtUnix]
-		if accumulator == nil || accumulator.sampleCount == 0 || accumulator.totalWeight == 0 {
+		if accumulator == nil || accumulator.sampleCount == 0 || len(accumulator.drivers) == 0 {
+			result.vehicles[vehicleType] = vehicleResult
 			continue
 		}
-		ratio := accumulator.weightedRatioSum / accumulator.totalWeight
-		driverCount := accumulator.drivers.Count()
-		score := 1 - ratio
-		vehicleResult := vehicleCongestionResult{
-			currentSpeed: ratio * vehicleBucket.referenceSpeed, referenceSpeed: vehicleBucket.referenceSpeed,
-			ratio: ratio, score: score, status: congestionStatusForScore(score),
-			driverCount: driverCount, sampleCount: accumulator.sampleCount, lateEventCount: accumulator.lateEventCount,
+		driverRatiosByBlock := make([][]float64, parameters.blockCount)
+		blockDrivers := make([]map[string]struct{}, parameters.blockCount)
+		for driverID, vote := range accumulator.drivers {
+			if vote == nil {
+				continue
+			}
+			for blockIndex := 0; blockIndex < parameters.blockCount && blockIndex < len(vote.blocks); blockIndex++ {
+				blockVote := vote.blocks[blockIndex]
+				if blockVote.pingCount == 0 {
+					continue
+				}
+				ratio := blockVote.ratioSum / float64(blockVote.pingCount)
+				driverRatiosByBlock[blockIndex] = append(driverRatiosByBlock[blockIndex], ratio)
+				if blockDrivers[blockIndex] == nil {
+					blockDrivers[blockIndex] = make(map[string]struct{})
+				}
+				blockDrivers[blockIndex][driverID] = struct{}{}
+			}
+		}
+		blockRatios := make([]float64, parameters.blockCount)
+		populatedBlocks := 0
+		for blockIndex, ratios := range driverRatiosByBlock {
+			if len(ratios) == 0 {
+				continue
+			}
+			blockRatios[blockIndex] = meanFloat64(ratios)
+			populatedBlocks++
+		}
+		vehicleResult.driverCount = len(accumulator.drivers)
+		vehicleResult.sampleCount = accumulator.sampleCount
+		vehicleResult.lateEventCount = accumulator.lateEventCount
+		if vehicleResult.driverCount < parameters.minimumDrivers || populatedBlocks == 0 {
+			result.vehicles[vehicleType] = vehicleResult
+			continue
+		}
+		windowRatio, transition := congestionWindowRatio(
+			blockRatios,
+			blockDrivers,
+			parameters.minimumDrivers,
+			parameters.confirmationBlocks,
+		)
+		previousRatio, hasPreviousRatio := congestionPreviousRatio(display, vehicleType)
+		finalRatio := windowRatio
+		if hasPreviousRatio {
+			alpha := congestionRecoveringAlpha
+			if windowRatio < previousRatio {
+				alpha = congestionWorseningAlpha
+			}
+			finalRatio = alpha*windowRatio + (1-alpha)*previousRatio
+		}
+		finalRatio = min(max(finalRatio, 0), 1)
+		score := 1 - finalRatio
+		vehicleResult.currentSpeed = finalRatio * vehicleBucket.referenceSpeed
+		vehicleResult.ratio = finalRatio
+		vehicleResult.score = score
+		vehicleResult.status = congestionStatusForScore(score)
+		vehicleResult.transition = transition
+		vehicleResult.confidence = "high"
+		if vehicleResult.driverCount < 2*parameters.minimumDrivers || transition {
+			vehicleResult.confidence = "low"
 		}
 		result.vehicles[vehicleType] = vehicleResult
 	}
 	return result
 }
 
-func congestionObservationTimeWeight(recordedAt, windowStartedAt time.Time, windowDuration time.Duration) float64 {
-	windowSeconds := windowDuration.Seconds()
-	if windowSeconds <= 0 {
-		return 1
+func congestionTimestampBlockIndex(recordedAt, windowStartedAt time.Time, windowDuration time.Duration, blockCount int) int {
+	if blockCount <= 1 || windowDuration <= 0 {
+		return 0
 	}
-	position := recordedAt.Sub(windowStartedAt).Seconds() / windowSeconds
-	return 1 + max(0, min(position, 1))
+	position := float64(recordedAt.Sub(windowStartedAt)) / float64(windowDuration)
+	index := int(math.Floor(position * float64(blockCount)))
+	if index < 0 {
+		return 0
+	}
+	if index >= blockCount {
+		return blockCount - 1
+	}
+	return index
+}
+
+func meanFloat64(values []float64) float64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sum := 0.0
+	for _, value := range values {
+		sum += value
+	}
+	return sum / float64(len(values))
+}
+
+func congestionWindowRatio(
+	blockRatios []float64,
+	blockDrivers []map[string]struct{},
+	minimumDrivers int,
+	confirmationBlocks int,
+) (float64, bool) {
+	windowRatio, populatedBlocks := meanPopulatedBlockRatios(blockRatios, blockDrivers, 0)
+	if populatedBlocks == 0 {
+		return 0, false
+	}
+	if confirmationBlocks <= 0 {
+		return windowRatio, false
+	}
+	breakIndex := -1
+	for index := 1; index < len(blockRatios); index++ {
+		if !congestionConfirmedTransition(blockRatios, blockDrivers, index, minimumDrivers, confirmationBlocks) {
+			continue
+		}
+		if congestionTransitionChange(blockRatios[index-1], blockRatios[index]) {
+			breakIndex = index
+		}
+	}
+	if breakIndex >= 0 {
+		recentRatio, recentBlocks := meanPopulatedBlockRatios(blockRatios, blockDrivers, breakIndex)
+		if recentBlocks > 0 {
+			return recentRatio, true
+		}
+	}
+	return windowRatio, false
+}
+
+func congestionConfirmedTransition(
+	blockRatios []float64,
+	blockDrivers []map[string]struct{},
+	index int,
+	minimumDrivers int,
+	confirmationBlocks int,
+) bool {
+	if index <= 0 || index >= len(blockRatios) || index >= len(blockDrivers) ||
+		len(blockDrivers[index-1]) == 0 || confirmationBlocks <= 0 || index+confirmationBlocks > len(blockRatios) {
+		return false
+	}
+	baseline := blockRatios[index-1]
+	direction := blockRatios[index] - baseline
+	if direction == 0 {
+		return false
+	}
+	uniqueDrivers := make(map[string]struct{})
+	for blockIndex := index; blockIndex < len(blockRatios); blockIndex++ {
+		if blockIndex >= len(blockDrivers) || len(blockDrivers[blockIndex]) == 0 ||
+			!congestionTransitionChange(baseline, blockRatios[blockIndex]) ||
+			(blockRatios[blockIndex]-baseline)*direction <= 0 {
+			return false
+		}
+		for driverID := range blockDrivers[blockIndex] {
+			uniqueDrivers[driverID] = struct{}{}
+		}
+	}
+	postBlockCount := len(blockRatios) - index
+	requiredDrivers := max(3, int(math.Ceil(float64(minimumDrivers*postBlockCount)/float64(len(blockRatios)))))
+	return len(uniqueDrivers) >= requiredDrivers
+}
+
+func congestionTransitionChange(previousRatio, currentRatio float64) bool {
+	absoluteChange := math.Abs(currentRatio - previousRatio)
+	if absoluteChange >= congestionTransitionThreshold {
+		return true
+	}
+	if absoluteChange < congestionTransitionMinimum {
+		return false
+	}
+	return absoluteChange/max(math.Abs(previousRatio), congestionTransitionRatioFloor) >= congestionTransitionRelative
+}
+
+func meanPopulatedBlockRatios(blockRatios []float64, blockDrivers []map[string]struct{}, start int) (float64, int) {
+	sum := 0.0
+	count := 0
+	for index := max(start, 0); index < len(blockRatios) && index < len(blockDrivers); index++ {
+		if len(blockDrivers[index]) == 0 {
+			continue
+		}
+		sum += blockRatios[index]
+		count++
+	}
+	if count == 0 {
+		return 0, 0
+	}
+	return sum / float64(count), count
+}
+
+func congestionPreviousRatio(display *congestionDisplayState, vehicleType string) (float64, bool) {
+	if display == nil {
+		return 0, false
+	}
+	state := display.vehicles[vehicleType]
+	if state == nil || !state.hasPreviousRatio {
+		return 0, false
+	}
+	return state.previousRatio, true
 }
 
 func congestionStatusForScore(score float64) string {
-	if score <= 1-congestionFreeRatio+congestionRatioTolerance {
+	if score < 0.3 {
 		return "FREE"
 	}
-	if score <= 1-congestionModerateRatio+congestionRatioTolerance {
+	if score < 0.5 {
 		return "MODERATE"
 	}
-	if score <= 1-congestionSlowRatio+congestionRatioTolerance {
+	if score < 0.8 {
 		return "SLOW"
 	}
 	return "CONGESTED"

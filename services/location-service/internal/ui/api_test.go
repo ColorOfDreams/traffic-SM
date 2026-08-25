@@ -135,12 +135,12 @@ func TestInputFilterPreviewUsesCanonicalRulesWithoutPublishing(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Stats.Received != 10 || result.Stats.Accepted != 3 || result.Stats.MatchingCandidates != 2 ||
-		result.Stats.LifecycleControls != 1 || result.Stats.Filtered != 6 || result.Stats.Rejected != 1 ||
+	if result.Stats.Received != 10 || result.Stats.Accepted != 2 || result.Stats.MatchingCandidates != 1 ||
+		result.Stats.LifecycleControls != 1 || result.Stats.Filtered != 7 || result.Stats.Rejected != 1 ||
 		result.Stats.FilteredHorizontalAccuracy != 2 {
 		t.Fatalf("unexpected stats: %+v", result.Stats)
 	}
-	if len(result.Decisions) != 10 || result.Decisions[0].Reason != "matching_candidate" ||
+	if len(result.Decisions) != 10 || result.Decisions[0].Reason != "trip_gate_cancelled_before_start" ||
 		result.Decisions[1].Reason != "lifecycle_control" ||
 		result.Decisions[2].Reason != "horizontal_accuracy_above_20m" ||
 		result.Decisions[3].Reason != "status_not_in_trip" ||
@@ -150,6 +150,32 @@ func TestInputFilterPreviewUsesCanonicalRulesWithoutPublishing(t *testing.T) {
 		result.Decisions[8].Reason != "unknown_vehicle_type" ||
 		result.Decisions[9].Decision != "rejected" {
 		t.Fatalf("unexpected decisions: %+v", result.Decisions)
+	}
+}
+
+func TestInputFilterPreviewMarksPendingStartPointsFilteredWhenOnlineArrives(t *testing.T) {
+	handler := NewHandler(Config{})
+	csv := strings.Join([]string{
+		"driver_id,t_timestamp,lat,lng,bearing,bearing_acc,horizontal_acc,speed,speed_acc,time_delta,vertical_acc,status,vehicle_type,time,timestamp,altitude,side,delta_time,distance",
+		"driver-1,00:00.0,21.0086670,105.8257310,114,5,5,0.4,0.5,0,3,IN TRIP,bike,8/25/2026 16:00,1787648400,10,,0,0",
+		"driver-1,00:05.0,21.0086643,105.8257370,114,5,5,0.4,0.5,5,3,IN TRIP,bike,8/25/2026 16:00,1787648405,10,,5,0.7",
+		"driver-1,00:10.0,21.0086643,105.8257370,114,5,5,0,0.5,5,3,ONLINE,bike,8/25/2026 16:00,1787648410,10,,5,0",
+	}, "\n")
+	request := httptest.NewRequest(http.MethodPost, "/ui/input-filter/preview", strings.NewReader(csv))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", response.Code, response.Body.String())
+	}
+	var result InputFilterPreviewResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Stats.MatchingCandidates != 0 || result.Stats.LifecycleControls != 1 || result.Stats.Filtered != 2 ||
+		result.Decisions[0].Reason != "trip_gate_cancelled_before_start" || result.Decisions[1].Decision != "filtered" {
+		t.Fatalf("unexpected pending-start preview: %+v", result)
 	}
 }
 
@@ -220,7 +246,7 @@ func TestGraphEdgesRejectsInvalidBoundsWithoutQueryingTile38(t *testing.T) {
 
 func TestTrafficQueryReturnsOnlyRequestedVehicleFields(t *testing.T) {
 	store := &trafficStoreStub{responses: []string{
-		`{"ok":true,"fields":{"traffic_status":"FREE","car_traffic_status":"CONGESTED","car_raw_traffic_status":"SLOW","car_current_speed":2.5,"car_reference_speed":13.9,"car_ratio":0.18,"car_sample_count":20,"car_driver_count":5,"car_updated_at":1786435200000,"car_status_updated_at":1786435200001,"car_data_sufficient":1,"minimum_driver_count":5,"window_seconds":300,"update_interval_seconds":300,"bike_traffic_status":"FREE"}}`,
+		`{"ok":true,"fields":{"traffic_status":"FREE","car_traffic_status":"CONGESTED","car_raw_traffic_status":"SLOW","car_current_speed":2.5,"car_reference_speed":13.9,"car_ratio":0.18,"car_sample_count":20,"car_driver_count":5,"car_updated_at":1786435200000,"car_status_updated_at":1786435200001,"car_data_sufficient":1,"car_minimum_driver_count":8,"minimum_driver_count":5,"window_seconds":300,"update_interval_seconds":300,"bike_traffic_status":"FREE"}}`,
 		`{"ok":true,"fields":{"traffic_status":"unknown"}}`,
 	}}
 	handler := NewHandler(Config{
@@ -229,7 +255,7 @@ func TestTrafficQueryReturnsOnlyRequestedVehicleFields(t *testing.T) {
 	})
 	request := httptest.NewRequest(
 		http.MethodPost,
-		"/ui/traffic/query",
+		"/ui/manager/traffic/query",
 		strings.NewReader(`{"city":"hanoi","vehicle_type":"car","traversal_keys":[42,43]}`),
 	)
 	response := httptest.NewRecorder()
@@ -253,11 +279,56 @@ func TestTrafficQueryReturnsOnlyRequestedVehicleFields(t *testing.T) {
 	if len(result.Items) != 2 || result.Items[0].VehicleType != "car" || result.Items[0].TrafficStatus != "CONGESTED" ||
 		result.Items[0].DriverCount == nil || *result.Items[0].DriverCount != 5 ||
 		result.Items[0].RawTrafficStatus != "SLOW" || result.Items[0].SampleCount == nil || *result.Items[0].SampleCount != 20 ||
-		result.Items[0].MinimumDriverCount == nil || *result.Items[0].MinimumDriverCount != 5 ||
+		result.Items[0].MinimumDriverCount == nil || *result.Items[0].MinimumDriverCount != 8 ||
 		result.Items[0].WindowSeconds == nil || *result.Items[0].WindowSeconds != 300 ||
 		result.Items[0].UpdateIntervalSeconds == nil || *result.Items[0].UpdateIntervalSeconds != 300 ||
-		result.Items[0].DataSufficient == nil || !*result.Items[0].DataSufficient || result.Items[1].TrafficStatus != "FREE" {
+		result.Items[0].DataSufficient == nil || !*result.Items[0].DataSufficient || result.Items[1].TrafficStatus != "UNKNOWN" {
 		t.Fatalf("unexpected traffic response: %+v", result)
+	}
+}
+
+func TestPublicTrafficQueryOmitsManagerFields(t *testing.T) {
+	store := &trafficStoreStub{responses: []string{
+		`{"ok":true,"fields":{"bike_traffic_status":"SLOW","bike_current_speed":2.5,"bike_driver_count":7,"bike_updated_at":1786435200000}}`,
+	}}
+	handler := NewHandler(Config{
+		Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi", GraphVersion: "graph-v1",
+	})
+	request := httptest.NewRequest(http.MethodPost, "/ui/traffic/query", strings.NewReader(`{"city":"hanoi","vehicle_type":"bike","traversal_keys":[42]}`))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK || strings.Contains(response.Body.String(), "driver_count") || strings.Contains(response.Body.String(), "current_speed") {
+		t.Fatalf("public response leaked manager fields: %d %s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `"traffic_status":"SLOW"`) || !strings.Contains(response.Body.String(), `"updated_at":1786435200000`) {
+		t.Fatalf("unexpected public response: %s", response.Body.String())
+	}
+}
+
+func TestManagerTrafficSnapshotScansVehicleData(t *testing.T) {
+	store := &storeStub{response: `{
+		"ok":true,
+		"fields":["bike_current_speed","bike_driver_count","bike_reference_speed","bike_traffic_status","bike_updated_at","traversal_key"],
+		"objects":[{"id":"graph-v1_e21_f","object":{"type":"LineString","coordinates":[[105.8,21.0],[105.81,21.01]]},"fields":[2.5,7,13.9,"SLOW",1786435200000,42]}]
+	}`}
+	handler := NewHandler(Config{Store: store, Collections: map[string]string{"hanoi": "hanoi_edges"}, DefaultCity: "hanoi"})
+	request := httptest.NewRequest(http.MethodGet, "/ui/manager/traffic/snapshot?city=hanoi&vehicle_type=bike&limit=100", nil)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	wantArguments := []string{"SCAN", "hanoi_edges", "WHERE", "bike_updated_at", "1", "+inf", "LIMIT", "100"}
+	if response.Code != http.StatusOK || !reflect.DeepEqual(store.arguments, wantArguments) {
+		t.Fatalf("unexpected snapshot response=%d body=%s arguments=%#v", response.Code, response.Body.String(), store.arguments)
+	}
+	var result ManagerTrafficSnapshotResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 1 || result.Items[0].TraversalKey != 42 || result.Items[0].DriverCount == nil || *result.Items[0].DriverCount != 7 || result.Focus == nil || (*result.Focus)[0] != 105.8 {
+		t.Fatalf("unexpected snapshot: %+v", result)
 	}
 }
 

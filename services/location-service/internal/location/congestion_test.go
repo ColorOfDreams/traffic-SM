@@ -163,7 +163,66 @@ func TestFlushOnRequestRunsInsideWorkerStateOwner(t *testing.T) {
 	}
 }
 
-func TestFlushKeepsVehicleFallbackIndependent(t *testing.T) {
+func TestDemoFlushPublishesCurrentWindowWithoutFinalizingIt(t *testing.T) {
+	store := &tileStoreStub{}
+	now := time.Date(2026, 8, 25, 10, 2, 0, 0, time.UTC)
+	windowStart := now.Truncate(5 * time.Minute)
+	key := congestionKey{graphVersion: "v1", traversalKey: 22}
+	congestion := &Congestion{
+		store: store, collections: []string{"hanoi"}, metrics: NewPerformanceMetrics(), now: func() time.Time { return now },
+		buckets: map[congestionKey]*congestionBucket{
+			key: {vehicles: map[string]*vehicleCongestionBucket{
+				"bike": testVehicleBucket(windowStart, speedMPS(50), map[string][]float64{
+					"bike-1": {speedMPS(5)}, "bike-2": {speedMPS(5)}, "bike-3": {speedMPS(5)},
+					"bike-4": {speedMPS(5)}, "bike-5": {speedMPS(5)},
+				}),
+			}},
+		},
+		displayStates: make(map[congestionKey]*congestionDisplayState),
+		pending:       make(map[congestionTopicPartition]*kgo.Record),
+		pendingFirst:  make(map[congestionTopicPartition]int64),
+	}
+
+	if err := congestion.flushWindow(context.Background(), windowStart, false); err != nil {
+		t.Fatal(err)
+	}
+	if store.calls != 1 {
+		t.Fatalf("Tile38 calls=%d, want 1 current-window update", store.calls)
+	}
+	if got := argumentAfter(store.arguments[0], "bike_traffic_status"); got != "CONGESTED" {
+		t.Fatalf("bike_traffic_status=%q, want CONGESTED", got)
+	}
+	if congestion.lastFinalizedWindowStart != 0 {
+		t.Fatalf("last finalized window=%d, want unchanged", congestion.lastFinalizedWindowStart)
+	}
+	if congestion.buckets[key].vehicles["bike"].windows[windowStart.Unix()] == nil {
+		t.Fatal("demo flush removed the active production window")
+	}
+}
+
+func TestFlushNowQueuesTheCurrentFiveMinuteWindow(t *testing.T) {
+	now := time.Date(2026, 8, 25, 10, 2, 31, 0, time.UTC)
+	congestion := &Congestion{
+		window:        5 * time.Minute,
+		now:           func() time.Time { return now },
+		flushRequests: make(chan congestionFlushRequest, 1),
+	}
+	completed := make(chan error, 1)
+	go func() {
+		completed <- congestion.FlushNow(context.Background())
+	}()
+
+	request := <-congestion.flushRequests
+	if request.windowStart == nil || !request.windowStart.Equal(now.Truncate(5*time.Minute)) {
+		t.Fatalf("window start=%v, want %s", request.windowStart, now.Truncate(5*time.Minute))
+	}
+	request.result <- nil
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFlushKeepsLastPublishedVehicleStateWhenDataIsInsufficient(t *testing.T) {
 	store := &tileStoreStub{}
 	metrics := NewPerformanceMetrics()
 	key := congestionKey{graphVersion: "v1", traversalKey: 2}
@@ -184,16 +243,16 @@ func TestFlushKeepsVehicleFallbackIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if store.calls != 1 {
-		t.Fatalf("Tile38 calls=%d, want 1 fallback-state update", store.calls)
+		t.Fatalf("Tile38 calls=%d, want 1 coverage update", store.calls)
 	}
 	if got := metrics.Snapshot().Congestion.BucketsFlushed; got != 1 {
-		t.Fatalf("flushed buckets=%d, want 1 fallback-state update", got)
+		t.Fatalf("flushed buckets=%d, want 1 coverage update", got)
 	}
 	if state := congestion.displayStates[key]; state != nil {
-		t.Fatalf("display state=%+v, want finalized FREE fallback state released from RAM", state)
+		t.Fatalf("display state=%+v, want finalized FREE state released from RAM", state)
 	}
-	if got := argumentAfter(store.arguments[0], "car_traffic_status"); got != "FREE" {
-		t.Fatalf("car_traffic_status=%q, want FREE fallback written before state release", got)
+	if got := argumentAfter(store.arguments[0], "car_traffic_status"); got != "" {
+		t.Fatalf("car_traffic_status=%q, want the last published status left unchanged", got)
 	}
 	if got := argumentAfter(store.arguments[0], "car_data_sufficient"); got != "0" {
 		t.Fatalf("car_data_sufficient=%q, want 0", got)
@@ -230,8 +289,40 @@ func TestFlushPublishesCarWithoutWaitingForBike(t *testing.T) {
 	if got := argumentAfter(store.arguments[0], "bike_data_sufficient"); got != "0" {
 		t.Fatalf("bike_data_sufficient=%q, want 0 with four bike drivers", got)
 	}
+	if got := argumentAfter(store.arguments[0], "bike_traffic_status"); got != "" {
+		t.Fatalf("bike_traffic_status=%q, want any existing Tile38 status left unchanged", got)
+	}
 	if got := argumentAfter(store.arguments[0], "traffic_status"); got != "0" {
 		t.Fatalf("legacy traffic_status=%q, want cleared", got)
+	}
+}
+
+func TestFlushKeepsSufficientVehicleFieldsWhenNextWindowHasNoObservations(t *testing.T) {
+	store := &tileStoreStub{errors: []error{nil}}
+	key := congestionKey{graphVersion: "v1", traversalKey: 2}
+	congestion := &Congestion{
+		store: store, collections: []string{"hanoi"}, metrics: NewPerformanceMetrics(),
+		buckets: map[congestionKey]*congestionBucket{},
+		displayStates: map[congestionKey]*congestionDisplayState{
+			key: {
+				vehicles: map[string]*congestionStatusState{
+					"bike": {publishedStatus: "SLOW", dataSufficient: true},
+				},
+			},
+		},
+	}
+
+	if err := congestion.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.calls != 1 {
+		t.Fatalf("Tile38 calls=%d, want 1", store.calls)
+	}
+	if got := argumentAfter(store.arguments[0], "bike_driver_count"); got != "" {
+		t.Fatalf("bike_driver_count=%q, want previous sufficient value preserved", got)
+	}
+	if got := argumentAfter(store.arguments[0], "bike_data_sufficient"); got != "" {
+		t.Fatalf("bike_data_sufficient=%q, want previous sufficient value preserved", got)
 	}
 }
 
@@ -261,7 +352,7 @@ func TestCalculateBucketCongestionKeepsVehicleTypesSeparate(t *testing.T) {
 		"bike": testVehicleBucket(windowStart.Add(time.Minute), speedMPS(40), testDrivers(20, speedMPS(36))),
 	}}
 
-	result := calculateBucketCongestion(bucket, windowStart.Unix())
+	result := calculateBucketCongestion(bucket, windowStart.Unix(), nil, 5*time.Minute)
 	if math.Abs(result.vehicles["car"].ratio-0.2) > 1e-9 || result.vehicles["car"].status != "SLOW" {
 		t.Fatalf("unexpected car result: %+v", result.vehicles["car"])
 	}
@@ -276,8 +367,8 @@ func TestCalculateBucketCongestionWeightsRecentObservationMore(t *testing.T) {
 	vehicleBucket := testVehicleBucket(windowStart, speedMPS(50), testDrivers(10, 0))
 	mergeTestVehicleBucket(vehicleBucket, testVehicleBucket(windowEnd.Add(-30*time.Second), speedMPS(50), testDrivers(6, speedMPS(40))))
 
-	result := calculateBucketCongestion(&congestionBucket{vehicles: map[string]*vehicleCongestionBucket{"car": vehicleBucket}}, windowStart.Unix()).vehicles["car"]
-	wantRatio := (6 * 0.8 * 1.9) / (10*1.0 + 6*1.9)
+	result := calculateBucketCongestion(&congestionBucket{vehicles: map[string]*vehicleCongestionBucket{"car": vehicleBucket}}, windowStart.Unix(), nil, 5*time.Minute).vehicles["car"]
+	wantRatio := 0.24
 	if math.Abs(result.ratio-wantRatio) > 1e-9 || result.sampleCount != 16 {
 		t.Fatalf("recent weighted result=%+v, want ratio %f", result, wantRatio)
 	}
@@ -288,9 +379,80 @@ func TestCongestionDriverCountDoesNotChangeSeverity(t *testing.T) {
 	windowStart := windowEnd.Add(-5 * time.Minute)
 	for _, test := range []struct{ drivers int }{{drivers: 5}, {drivers: 20}, {drivers: 60}} {
 		vehicleBucket := testVehicleBucket(windowStart.Add(time.Minute), speedMPS(50), testDrivers(test.drivers, 0))
-		result := calculateBucketCongestion(&congestionBucket{vehicles: map[string]*vehicleCongestionBucket{"car": vehicleBucket}}, windowStart.Unix()).vehicles["car"]
+		result := calculateBucketCongestion(&congestionBucket{vehicles: map[string]*vehicleCongestionBucket{"car": vehicleBucket}}, windowStart.Unix(), nil, 5*time.Minute).vehicles["car"]
 		if (test.drivers <= congestionExactDriverCapacity && result.driverCount != test.drivers) || result.driverCount < test.drivers-2 || result.driverCount > test.drivers+2 || result.score != 1 || result.status != "CONGESTED" {
 			t.Fatalf("drivers=%d result=%+v", test.drivers, result)
+		}
+	}
+}
+
+func TestCongestionWindowRatioAcceptsOneMotorwayBlock(t *testing.T) {
+	blockRatios := []float64{1, 1, 1, 0.55}
+	blockDrivers := []map[string]struct{}{
+		testBlockDrivers("old-0", 4),
+		testBlockDrivers("old-1", 4),
+		testBlockDrivers("old-2", 4),
+		testBlockDrivers("new", 4),
+	}
+
+	ratio, transition := congestionWindowRatio(blockRatios, blockDrivers, 15, 1)
+	if !transition || math.Abs(ratio-0.55) > 1e-9 {
+		t.Fatalf("ratio=%f transition=%t, want 0.55 and true", ratio, transition)
+	}
+}
+
+func TestCongestionWindowRatioRejectsOnePrimarySignalBlock(t *testing.T) {
+	blockRatios := []float64{1, 1, 0.55, 1}
+	blockDrivers := []map[string]struct{}{
+		testBlockDrivers("free-0", 4),
+		testBlockDrivers("free-1", 4),
+		testBlockDrivers("signal", 4),
+		testBlockDrivers("free-2", 4),
+	}
+
+	ratio, transition := congestionWindowRatio(blockRatios, blockDrivers, 15, 2)
+	if transition || math.Abs(ratio-0.8875) > 1e-9 {
+		t.Fatalf("ratio=%f transition=%t, want 0.8875 and false", ratio, transition)
+	}
+}
+
+func TestCongestionWindowRatioAcceptsTwoPrimaryCongestedBlocks(t *testing.T) {
+	blockRatios := []float64{1, 1, 0.55, 0.45}
+	blockDrivers := []map[string]struct{}{
+		testBlockDrivers("free-0", 4),
+		testBlockDrivers("free-1", 4),
+		testBlockDrivers("slow-0", 4),
+		testBlockDrivers("slow-1", 4),
+	}
+
+	ratio, transition := congestionWindowRatio(blockRatios, blockDrivers, 15, 2)
+	if !transition || math.Abs(ratio-0.5) > 1e-9 {
+		t.Fatalf("ratio=%f transition=%t, want 0.5 and true", ratio, transition)
+	}
+}
+
+func TestCongestionTransitionChangeDetectsRelativeDropAtLowRatio(t *testing.T) {
+	if !congestionTransitionChange(0.2, 0.05) {
+		t.Fatal("0.2 to 0.05 should be a transition despite absolute change below 0.25")
+	}
+	if congestionTransitionChange(0.2, 0.14) {
+		t.Fatal("absolute changes below the minimum should not trigger a transition")
+	}
+}
+
+func TestCongestionTimestampBlockIndexUsesPingTime(t *testing.T) {
+	windowStart := time.Date(2026, 8, 25, 10, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		offset time.Duration
+		want   int
+	}{
+		{offset: 0, want: 0},
+		{offset: 74 * time.Second, want: 0},
+		{offset: 75 * time.Second, want: 1},
+		{offset: 299 * time.Second, want: 3},
+	} {
+		if got := congestionTimestampBlockIndex(windowStart.Add(test.offset), windowStart, 5*time.Minute, 4); got != test.want {
+			t.Fatalf("offset=%s block=%d, want %d", test.offset, got, test.want)
 		}
 	}
 }
@@ -389,7 +551,7 @@ func TestCongestionFallbackCatchesUpAfterMissedTicks(t *testing.T) {
 	}
 }
 
-func TestFallbackSchedulerWritesFirstStepAtSixMinutes(t *testing.T) {
+func TestFallbackSchedulerDoesNotChangeInsufficientTraffic(t *testing.T) {
 	startedAt := time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC)
 	key := congestionKey{graphVersion: "v1", traversalKey: 2}
 	store := &tileStoreStub{}
@@ -417,15 +579,12 @@ func TestFallbackSchedulerWritesFirstStepAtSixMinutes(t *testing.T) {
 	if err := congestion.flushDueFallbacks(startedAt.Add(6 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if store.calls != 1 {
-		t.Fatalf("Tile38 calls=%d at six minutes, want 1", store.calls)
-	}
-	if got := argumentAfter(store.arguments[0], "car_traffic_status"); got != "SLOW" {
-		t.Fatalf("car_traffic_status=%q, want SLOW", got)
+	if store.calls != 0 {
+		t.Fatalf("Tile38 calls=%d at six minutes, want no fallback writes", store.calls)
 	}
 }
 
-func TestBikeFallbackDoesNotOverwriteSufficientCarState(t *testing.T) {
+func TestBikeFallbackSchedulerDoesNotOverwriteSufficientCarState(t *testing.T) {
 	startedAt := time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC)
 	key := congestionKey{graphVersion: "v1", traversalKey: 2}
 	store := &tileStoreStub{}
@@ -448,14 +607,8 @@ func TestBikeFallbackDoesNotOverwriteSufficientCarState(t *testing.T) {
 	if err := congestion.flushDueFallbacks(startedAt.Add(6 * time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if store.calls != 1 {
-		t.Fatalf("Tile38 calls=%d, want one bike fallback update", store.calls)
-	}
-	if got := argumentAfter(store.arguments[0], "bike_traffic_status"); got != "SLOW" {
-		t.Fatalf("bike_traffic_status=%q, want SLOW", got)
-	}
-	if got := argumentAfter(store.arguments[0], "car_traffic_status"); got != "" {
-		t.Fatalf("car_traffic_status=%q, want car omitted from bike fallback write", got)
+	if store.calls != 0 {
+		t.Fatalf("Tile38 calls=%d, want no fallback writes", store.calls)
 	}
 	if !congestion.displayStates[key].vehicles["car"].dataSufficient {
 		t.Fatal("sufficient car state was changed by bike fallback")
@@ -485,7 +638,7 @@ func TestCongestionAddDeduplicatesInsideFixedWindowAccumulator(t *testing.T) {
 		t.Fatalf("window accumulator was not created: %+v", bucket)
 	}
 	for _, accumulator := range bucket.vehicles["car"].windows {
-		if accumulator.sampleCount != 1 || accumulator.drivers.Count() != 1 {
+		if accumulator.sampleCount != 1 || len(accumulator.drivers) != 1 {
 			t.Fatalf("aggregate=%+v, want one observation and one distinct driver", accumulator)
 		}
 	}
@@ -522,10 +675,11 @@ func TestCongestionAddAppliesObservationTimeWeightImmediately(t *testing.T) {
 	result := calculateBucketCongestion(
 		congestion.buckets[congestionKey{graphVersion: "v1", traversalKey: traversalKey}],
 		windowStart.Unix(),
+		nil,
+		5*time.Minute,
 	).vehicles["car"]
-	wantRatio := 1.8 / 2.8
-	if math.Abs(result.ratio-wantRatio) > 1e-9 || result.sampleCount != 2 || result.driverCount != 2 {
-		t.Fatalf("weighted result=%+v, want ratio=%f with two samples and drivers", result, wantRatio)
+	if result.ratio != 0 || result.status != "" || result.sampleCount != 1 || result.driverCount != 1 {
+		t.Fatalf("insufficient result=%+v, want one valid positive-speed sample and no status", result)
 	}
 }
 
@@ -538,25 +692,25 @@ func TestCongestionColdStartReferenceSpeeds(t *testing.T) {
 		wantOK        bool
 	}{
 		{vehicleType: "car", roadClass: "motorway", wantKMH: 80, wantOK: true},
-		{vehicleType: "car", roadClass: "motorway", roadClassLink: true, wantKMH: 68, wantOK: true},
-		{vehicleType: "bike", roadClass: "motorway"},
-		{vehicleType: "bike", roadClass: "motorway", roadClassLink: true},
-		{vehicleType: "car", roadClass: "trunk", wantKMH: 65, wantOK: true},
-		{vehicleType: "car", roadClass: "trunk", roadClassLink: true, wantKMH: 55.25, wantOK: true},
-		{vehicleType: "bike", roadClass: "trunk", wantKMH: 50, wantOK: true},
-		{vehicleType: "bike", roadClass: "trunk", roadClassLink: true, wantKMH: 42.5, wantOK: true},
+		{vehicleType: "car", roadClass: "motorway", roadClassLink: true, wantKMH: 40, wantOK: true},
+		{vehicleType: "bike", roadClass: "motorway", wantKMH: 80, wantOK: true},
+		{vehicleType: "bike", roadClass: "motorway", roadClassLink: true, wantKMH: 40, wantOK: true},
+		{vehicleType: "car", roadClass: "trunk", wantKMH: 60, wantOK: true},
+		{vehicleType: "car", roadClass: "trunk", roadClassLink: true, wantKMH: 30, wantOK: true},
+		{vehicleType: "bike", roadClass: "trunk", wantKMH: 60, wantOK: true},
+		{vehicleType: "bike", roadClass: "trunk", roadClassLink: true, wantKMH: 30, wantOK: true},
 		{vehicleType: "car", roadClass: "primary", wantKMH: 50, wantOK: true},
-		{vehicleType: "car", roadClass: "primary", roadClassLink: true, wantKMH: 42.5, wantOK: true},
-		{vehicleType: "bike", roadClass: "primary", wantKMH: 40, wantOK: true},
-		{vehicleType: "bike", roadClass: "primary", roadClassLink: true, wantKMH: 34, wantOK: true},
+		{vehicleType: "car", roadClass: "primary", roadClassLink: true, wantKMH: 25, wantOK: true},
+		{vehicleType: "bike", roadClass: "primary", wantKMH: 50, wantOK: true},
+		{vehicleType: "bike", roadClass: "primary", roadClassLink: true, wantKMH: 25, wantOK: true},
 		{vehicleType: "car", roadClass: "secondary", wantKMH: 40, wantOK: true},
-		{vehicleType: "car", roadClass: "secondary", roadClassLink: true, wantKMH: 34, wantOK: true},
-		{vehicleType: "bike", roadClass: "secondary", wantKMH: 35, wantOK: true},
-		{vehicleType: "bike", roadClass: "secondary", roadClassLink: true, wantKMH: 29.75, wantOK: true},
+		{vehicleType: "car", roadClass: "secondary", roadClassLink: true, wantKMH: 20, wantOK: true},
+		{vehicleType: "bike", roadClass: "secondary", wantKMH: 40, wantOK: true},
+		{vehicleType: "bike", roadClass: "secondary", roadClassLink: true, wantKMH: 20, wantOK: true},
 		{vehicleType: "car", roadClass: "tertiary", wantKMH: 35, wantOK: true},
-		{vehicleType: "car", roadClass: "tertiary", roadClassLink: true, wantKMH: 29.75, wantOK: true},
-		{vehicleType: "bike", roadClass: "tertiary", wantKMH: 30, wantOK: true},
-		{vehicleType: "bike", roadClass: "tertiary", roadClassLink: true, wantKMH: 25.5, wantOK: true},
+		{vehicleType: "car", roadClass: "tertiary", roadClassLink: true, wantKMH: 17.5, wantOK: true},
+		{vehicleType: "bike", roadClass: "tertiary", wantKMH: 35, wantOK: true},
+		{vehicleType: "bike", roadClass: "tertiary", roadClassLink: true, wantKMH: 17.5, wantOK: true},
 	}
 
 	for _, test := range tests {
@@ -589,7 +743,7 @@ func TestCongestionAddIgnoresObservationWithoutColdStartReference(t *testing.T) 
 	}
 
 	snapshot := metrics.Snapshot().Congestion
-	if snapshot.IgnoredReferenceSpeed != 2 || snapshot.Used != 0 || len(congestion.buckets) != 0 {
+	if snapshot.IgnoredReferenceSpeed != 1 || snapshot.Used != 1 || len(congestion.buckets) != 1 {
 		t.Fatalf("unexpected congestion state: metrics=%+v buckets=%d", snapshot, len(congestion.buckets))
 	}
 }
@@ -646,9 +800,12 @@ func TestCongestionStatusUsesSeverityLevels(t *testing.T) {
 		score     float64
 		wantLevel string
 	}{
-		{score: 0.3, wantLevel: "FREE"},
-		{score: 0.5, wantLevel: "MODERATE"},
-		{score: 0.8, wantLevel: "SLOW"},
+		{score: 0.29, wantLevel: "FREE"},
+		{score: 0.3, wantLevel: "MODERATE"},
+		{score: 0.49, wantLevel: "MODERATE"},
+		{score: 0.5, wantLevel: "SLOW"},
+		{score: 0.79, wantLevel: "SLOW"},
+		{score: 0.8, wantLevel: "CONGESTED"},
 		{score: 0.81, wantLevel: "CONGESTED"},
 	}
 
@@ -679,7 +836,7 @@ func TestFlushWritesColdStartReferenceSpeed(t *testing.T) {
 	if got := argumentAfter(store.arguments[0], "car_sample_count"); got != "5" {
 		t.Fatalf("car_sample_count=%q, want 5", got)
 	}
-	if got := argumentAfter(store.arguments[0], "aggregation_method"); got != "5m_event_time_weighted_ratio_average" {
+	if got := argumentAfter(store.arguments[0], "aggregation_method"); got != "5m_driver_block_transition_asymmetric_smoothing" {
 		t.Fatalf("aggregation_method=%q", got)
 	}
 	if got := argumentAfter(store.arguments[0], "traffic_status"); got != "0" {
@@ -706,20 +863,28 @@ func testVehicleBucket(startedAt time.Time, referenceSpeed float64, speedsByDriv
 		startedAt = windowStart.Add(time.Minute)
 	}
 	windowStart := startedAt.Truncate(5 * time.Minute)
-	accumulator := &congestionWindowAccumulator{startedAtUnix: windowStart.Unix()}
-	weight := congestionObservationTimeWeight(startedAt, windowStart, 5*time.Minute)
+	accumulator := &congestionWindowAccumulator{startedAtUnix: windowStart.Unix(), drivers: make(map[string]*congestionDriverVote)}
 	for driverID, speeds := range speedsByDriver {
-		accumulator.drivers.Add(driverID)
+		vote := accumulator.drivers[driverID]
+		if vote == nil {
+			vote = &congestionDriverVote{blocks: make([]congestionDriverBlockVote, 1)}
+			accumulator.drivers[driverID] = vote
+		}
 		for _, speed := range speeds {
 			ratio := min(speed/referenceSpeed, 1)
-			accumulator.weightedRatioSum += ratio * weight
-			accumulator.totalWeight += weight
+			vote.blocks[0].ratioSum += ratio
+			vote.blocks[0].pingCount++
 			accumulator.sampleCount++
 		}
 	}
 	return &vehicleCongestionBucket{
 		windows:        map[int64]*congestionWindowAccumulator{accumulator.startedAtUnix: accumulator},
 		referenceSpeed: referenceSpeed,
+		parameters: congestionClassParameters{
+			referenceSpeedMPS: referenceSpeed,
+			blockCount:        1,
+			minimumDrivers:    5,
+		},
 	}
 }
 
@@ -730,11 +895,25 @@ func mergeTestVehicleBucket(target, source *vehicleCongestionBucket) {
 			target.windows[startedAt] = sourceAccumulator
 			continue
 		}
-		targetAccumulator.weightedRatioSum += sourceAccumulator.weightedRatioSum
-		targetAccumulator.totalWeight += sourceAccumulator.totalWeight
 		targetAccumulator.sampleCount += sourceAccumulator.sampleCount
 		targetAccumulator.lateEventCount += sourceAccumulator.lateEventCount
-		targetAccumulator.drivers.Merge(sourceAccumulator.drivers)
+		if targetAccumulator.drivers == nil {
+			targetAccumulator.drivers = make(map[string]*congestionDriverVote)
+		}
+		for driverID, sourceVote := range sourceAccumulator.drivers {
+			targetVote := targetAccumulator.drivers[driverID]
+			if targetVote == nil {
+				targetAccumulator.drivers[driverID] = sourceVote
+				continue
+			}
+			if len(targetVote.blocks) < len(sourceVote.blocks) {
+				targetVote.blocks = append(targetVote.blocks, make([]congestionDriverBlockVote, len(sourceVote.blocks)-len(targetVote.blocks))...)
+			}
+			for blockIndex, sourceBlock := range sourceVote.blocks {
+				targetVote.blocks[blockIndex].ratioSum += sourceBlock.ratioSum
+				targetVote.blocks[blockIndex].pingCount += sourceBlock.pingCount
+			}
+		}
 	}
 }
 
@@ -742,6 +921,14 @@ func testDrivers(count int, speed float64) map[string][]float64 {
 	drivers := make(map[string][]float64, count)
 	for index := range count {
 		drivers[fmt.Sprintf("driver-%d", index)] = []float64{speed}
+	}
+	return drivers
+}
+
+func testBlockDrivers(prefix string, count int) map[string]struct{} {
+	drivers := make(map[string]struct{}, count)
+	for index := range count {
+		drivers[fmt.Sprintf("%s-%d", prefix, index)] = struct{}{}
 	}
 	return drivers
 }

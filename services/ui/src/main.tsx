@@ -5,12 +5,9 @@ import "maplibre-gl/dist/maplibre-gl.css"
 import "@/index.css"
 
 const App = lazy(() => import("@/app").then((module) => ({ default: module.App })))
-const MatchingPage = lazy(() => import("@/app").then((module) => ({ default: module.MatchingPage })))
 const ManagerPage = lazy(() => import("@/components/manager-page").then((module) => ({ default: module.ManagerPage })))
 const CongestionPage = lazy(() => import("@/components/congestion-page").then((module) => ({ default: module.CongestionPage })))
 const E2ETestPage = lazy(() => import("@/components/e2e-test-page").then((module) => ({ default: module.E2ETestPage })))
-const TrafficTestPage = lazy(() => import("@/components/e2e-test-page").then((module) => ({ default: module.TrafficTestPage })))
-const TrafficPerformancePage = lazy(() => import("@/components/traffic-performance-page").then((module) => ({ default: module.TrafficPerformancePage })))
 
 const pathname = window.location.pathname.replace(/\/+$/, "") || "/"
 
@@ -32,23 +29,38 @@ function GrafanaDashboardRedirect() {
 
 function currentPage() {
   switch (pathname) {
+    case "/":
+      return <App />
     case "/manager":
       return <ManagerPage />
-    case "/matching":
-      return <MatchingPage />
     case "/congestion":
       return <CongestionPage />
     case "/dashboard":
       return <GrafanaDashboardRedirect />
     case "/test":
       return <E2ETestPage />
+    case "/simulator":
+      return <ManagerPage initialTool="simulator" />
+    case "/matching":
     case "/traffic-test":
-      return <TrafficTestPage />
     case "/performance":
-      return <TrafficPerformancePage />
+      return <NotFoundPage />
     default:
       return <App />
   }
+}
+
+function NotFoundPage() {
+  return (
+    <main className="grid h-dvh place-items-center bg-background px-6 text-center">
+      <div>
+        <p className="text-sm font-semibold text-primary">404</p>
+        <h1 className="mt-2 text-2xl font-bold text-foreground">Trang này không còn tồn tại</h1>
+        <p className="mt-2 text-sm text-muted-foreground">Đường dẫn cũ đã được gỡ khỏi Traffic System.</p>
+        <a href="/manager" className="mt-5 inline-flex rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold text-primary-foreground">Về Test Manager</a>
+      </div>
+    </main>
+  )
 }
 
 createRoot(document.getElementById("root")!).render(

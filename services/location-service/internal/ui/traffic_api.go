@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/ColorOfDreams/traffic-system/services/location-service/internal/location"
@@ -12,7 +13,7 @@ import (
 
 const maxTrafficQueryKeys = 2000
 
-func trafficQuery(config Config) http.HandlerFunc {
+func trafficQuery(config Config, detailed bool) http.HandlerFunc {
 	return func(responseWriter http.ResponseWriter, request *http.Request) {
 		if config.Store == nil || strings.TrimSpace(config.GraphVersion) == "" {
 			writeJSON(responseWriter, http.StatusServiceUnavailable, ErrorResponse{
@@ -90,8 +91,99 @@ func trafficQuery(config Config) http.HandlerFunc {
 			}
 			items[index] = item
 		}
-		writeJSON(responseWriter, http.StatusOK, TrafficQueryResponse{Items: items})
+		if detailed {
+			writeJSON(responseWriter, http.StatusOK, TrafficQueryResponse{Items: items})
+			return
+		}
+		publicItems := make([]PublicTrafficItem, len(items))
+		for index, item := range items {
+			publicItems[index] = PublicTrafficItem{
+				TraversalKey: item.TraversalKey, VehicleType: item.VehicleType,
+				TrafficStatus: item.TrafficStatus, UpdatedAt: item.UpdatedAt,
+			}
+		}
+		writeJSON(responseWriter, http.StatusOK, PublicTrafficQueryResponse{Items: publicItems})
 	}
+}
+
+func managerTrafficSnapshot(config Config) http.HandlerFunc {
+	return func(responseWriter http.ResponseWriter, request *http.Request) {
+		if config.Store == nil {
+			writeJSON(responseWriter, http.StatusServiceUnavailable, ErrorResponse{Code: "traffic_unavailable", Message: "traffic storage is not configured"})
+			return
+		}
+		city := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("city")))
+		if city == "" {
+			city = config.DefaultCity
+		}
+		collection, ok := config.Collections[city]
+		if !ok || collection == "" {
+			writeJSON(responseWriter, http.StatusBadRequest, ErrorResponse{Code: "invalid_city", Message: "city must be hanoi or hochiminh"})
+			return
+		}
+		vehicleType := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("vehicle_type")))
+		if vehicleType != "car" && vehicleType != "bike" {
+			writeJSON(responseWriter, http.StatusBadRequest, ErrorResponse{Code: "invalid_vehicle_type", Message: "vehicle_type must be car or bike"})
+			return
+		}
+		limit, err := parseLimit(request.URL.Query().Get("limit"))
+		if err != nil {
+			writeJSON(responseWriter, http.StatusBadRequest, ErrorResponse{Code: "invalid_limit", Message: err.Error()})
+			return
+		}
+		response, err := config.Store.Do(
+			"SCAN", collection,
+			"WHERE", vehicleType+"_updated_at", "1", "+inf",
+			"LIMIT", strconv.Itoa(limit),
+		)
+		if err != nil {
+			writeJSON(responseWriter, http.StatusBadGateway, ErrorResponse{Code: "tile38_query_failed", Message: err.Error()})
+			return
+		}
+		snapshot, err := decodeManagerTrafficSnapshot(vehicleType, response)
+		if err != nil {
+			writeJSON(responseWriter, http.StatusBadGateway, ErrorResponse{Code: "tile38_response_invalid", Message: err.Error()})
+			return
+		}
+		writeJSON(responseWriter, http.StatusOK, snapshot)
+	}
+}
+
+func decodeManagerTrafficSnapshot(vehicleType, response string) (ManagerTrafficSnapshotResponse, error) {
+	var decoded tile38Response
+	if err := json.Unmarshal([]byte(response), &decoded); err != nil {
+		return ManagerTrafficSnapshotResponse{}, fmt.Errorf("decode Tile38 Simulator traffic: %w", err)
+	}
+	if !decoded.OK {
+		return ManagerTrafficSnapshotResponse{}, fmt.Errorf("Tile38 Simulator traffic failed: %s", decoded.Err)
+	}
+	result := ManagerTrafficSnapshotResponse{Items: make([]TrafficItem, 0, len(decoded.Objects))}
+	for _, object := range decoded.Objects {
+		if len(object.Fields) != len(decoded.Fields) {
+			continue
+		}
+		fields := make(map[string]any, len(decoded.Fields))
+		for index, field := range decoded.Fields {
+			fields[field] = object.Fields[index]
+		}
+		traversalKey := integerField(fields, "traversal_key")
+		if traversalKey == nil {
+			continue
+		}
+		item := trafficItemFromFields(*traversalKey, vehicleType, fields)
+		if item.UpdatedAt == nil {
+			continue
+		}
+		result.Items = append(result.Items, item)
+		if result.Focus == nil && len(object.Object) > 0 {
+			var geometry LineStringGeometry
+			if json.Unmarshal(object.Object, &geometry) == nil && len(geometry.Coordinates) > 0 {
+				focus := geometry.Coordinates[0]
+				result.Focus = &focus
+			}
+		}
+	}
+	return result, nil
 }
 
 func uniqueTrafficKeys(input []int64) ([]int64, error) {
@@ -132,7 +224,7 @@ func executeTrafficCommands(store TileStore, commands [][]string) ([]string, err
 }
 
 func decodeTrafficItem(traversalKey int64, vehicleType, response string) (TrafficItem, error) {
-	item := TrafficItem{TraversalKey: traversalKey, VehicleType: vehicleType, TrafficStatus: "FREE"}
+	item := TrafficItem{TraversalKey: traversalKey, VehicleType: vehicleType, TrafficStatus: "UNKNOWN"}
 	var decoded struct {
 		OK     bool           `json:"ok"`
 		Fields map[string]any `json:"fields"`
@@ -144,7 +236,11 @@ func decodeTrafficItem(traversalKey int64, vehicleType, response string) (Traffi
 		return item, nil
 	}
 
-	fields := decoded.Fields
+	return trafficItemFromFields(traversalKey, vehicleType, decoded.Fields), nil
+}
+
+func trafficItemFromFields(traversalKey int64, vehicleType string, fields map[string]any) TrafficItem {
+	item := TrafficItem{TraversalKey: traversalKey, VehicleType: vehicleType, TrafficStatus: "UNKNOWN"}
 	prefix := vehicleType + "_"
 	item.TrafficStatus = normalizedTrafficStatus(fields[prefix+"traffic_status"])
 	item.RawTrafficStatus = optionalTrafficStatus(fields[prefix+"raw_traffic_status"])
@@ -159,17 +255,20 @@ func decodeTrafficItem(traversalKey int64, vehicleType, response string) (Traffi
 	item.LastSufficientAt = integerField(fields, prefix+"last_sufficient_at")
 	item.FallbackStep = integerField(fields, prefix+"fallback_step")
 	item.DataSufficient = booleanField(fields, prefix+"data_sufficient")
-	item.MinimumDriverCount = integerField(fields, "minimum_driver_count")
+	item.MinimumDriverCount = integerField(fields, prefix+"minimum_driver_count")
+	if item.MinimumDriverCount == nil {
+		item.MinimumDriverCount = integerField(fields, "minimum_driver_count")
+	}
 	item.WindowSeconds = integerField(fields, "window_seconds")
 	item.UpdateIntervalSeconds = integerField(fields, "update_interval_seconds")
-	return item, nil
+	return item
 }
 
 func optionalTrafficStatus(value any) string {
 	status, _ := value.(string)
 	status = strings.ToUpper(strings.TrimSpace(status))
 	switch status {
-	case "FREE", "MODERATE", "SLOW", "CONGESTED":
+	case "UNKNOWN", "FREE", "MODERATE", "SLOW", "CONGESTED":
 		return status
 	default:
 		return ""
@@ -189,10 +288,10 @@ func normalizedTrafficStatus(value any) string {
 	status, _ := value.(string)
 	status = strings.ToUpper(strings.TrimSpace(status))
 	switch status {
-	case "FREE", "MODERATE", "SLOW", "CONGESTED":
+	case "UNKNOWN", "FREE", "MODERATE", "SLOW", "CONGESTED":
 		return status
 	default:
-		return "FREE"
+		return "UNKNOWN"
 	}
 }
 

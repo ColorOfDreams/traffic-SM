@@ -415,7 +415,3 @@ export function E2ETestPage({ showTrafficMap = false, embedded = false }: E2ETes
     </main>
   )
 }
-
-export function TrafficTestPage() {
-  return <E2ETestPage showTrafficMap />
-}

@@ -1,6 +1,6 @@
 import type { CityId } from "@/data/cities"
 
-export type TrafficStatus = "FREE" | "MODERATE" | "SLOW" | "CONGESTED"
+export type TrafficStatus = "UNKNOWN" | "FREE" | "MODERATE" | "SLOW" | "CONGESTED"
 export type TrafficVehicleType = "car" | "bike"
 
 export type TrafficItem = {
@@ -30,6 +30,9 @@ export type EffectiveTrafficState = {
 }
 
 export function effectiveTrafficState(item: TrafficItem): EffectiveTrafficState {
+  if (item.traffic_status === "UNKNOWN") {
+    return { traffic_status: "FREE" }
+  }
 	const measuredRatio = item.ratio != null && Number.isFinite(item.ratio)
 		? Math.min(1, Math.max(0, item.ratio))
     : undefined
@@ -49,6 +52,19 @@ type TrafficQueryResponse = {
   items: TrafficItem[]
 }
 
+export type ManagerTrafficSnapshot = {
+  items: TrafficItem[]
+  focus?: [number, number]
+}
+
+async function trafficResponse(response: Response) {
+  if (!response.ok) {
+    const error = await response.json().catch(() => null) as { message?: string } | null
+    throw new Error(error?.message ?? `Không tải được traffic (${response.status})`)
+  }
+  return response
+}
+
 export async function queryTraffic(
   city: CityId,
 	vehicleType: TrafficVehicleType,
@@ -61,10 +77,32 @@ export async function queryTraffic(
     body: JSON.stringify({ city, vehicle_type: vehicleType, traversal_keys: traversalKeys }),
     signal,
   })
-  if (!response.ok) {
-    const error = await response.json().catch(() => null) as { message?: string } | null
-    throw new Error(error?.message ?? `Không tải được traffic (${response.status})`)
-  }
-  const result = await response.json() as TrafficQueryResponse
+  const result = await (await trafficResponse(response)).json() as TrafficQueryResponse
   return result.items
+}
+
+export async function queryManagerTraffic(
+  city: CityId,
+  vehicleType: TrafficVehicleType,
+  traversalKeys: number[],
+  signal: AbortSignal,
+): Promise<TrafficItem[]> {
+  const response = await fetch("/api/ui/manager/traffic/query", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ city, vehicle_type: vehicleType, traversal_keys: traversalKeys }),
+    signal,
+  })
+  const result = await (await trafficResponse(response)).json() as TrafficQueryResponse
+  return result.items
+}
+
+export async function getManagerTrafficSnapshot(
+  city: CityId,
+  vehicleType: TrafficVehicleType,
+  signal: AbortSignal,
+): Promise<ManagerTrafficSnapshot> {
+  const query = new URLSearchParams({ city, vehicle_type: vehicleType, limit: "5000" })
+  const response = await fetch(`/api/ui/manager/traffic/snapshot?${query}`, { signal })
+  return await (await trafficResponse(response)).json() as ManagerTrafficSnapshot
 }

@@ -2,9 +2,7 @@ import { useState } from "react"
 
 import { CitySwitcher } from "@/components/city-switcher"
 import { MapCanvas } from "@/components/map-canvas"
-import { MapMatchPanel } from "@/components/map-match-panel"
 import type { CityId } from "@/data/cities"
-import type { MapMatchResult } from "@/data/map-match"
 import type { TrafficVehicleType } from "@/data/traffic"
 
 export function App() {
@@ -38,19 +36,6 @@ export function App() {
           ))}
         </div>
       </div>
-    </main>
-  )
-}
-
-export function MatchingPage({ embedded = false }: { embedded?: boolean }) {
-  const [city, setCity] = useState<CityId>("hanoi")
-  const [mapMatchResult, setMapMatchResult] = useState<MapMatchResult | null>(null)
-
-  return (
-    <main className={`relative w-full overflow-hidden bg-background ${embedded ? "h-full" : "h-dvh"}`}>
-      <MapCanvas city={city} mapMatchResult={mapMatchResult} showTrafficDetails />
-      <CitySwitcher city={city} onChange={setCity} />
-      <MapMatchPanel onResult={setMapMatchResult} />
     </main>
   )
 }

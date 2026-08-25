@@ -152,6 +152,7 @@ func run() error {
 	case <-ctx.Done():
 	case err := <-workerErrors:
 		runError = err
+		log.Printf("location-service stopping after worker failure: %v", err)
 		stop()
 	case err := <-serverErrors:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {

@@ -39,6 +39,7 @@ type MatchConfig struct {
 	GateStateTopic      string
 	GateStore           *TripGateStore
 	ConsumerGroup       string
+	StartAtLatest       bool
 	InactivityTimeout   time.Duration // Thời gian xóa buffer tài xế khỏi ram
 	TraceFlushInterval  time.Duration
 	TraceLookaheadCount int
@@ -122,13 +123,17 @@ func NewMatch(config MatchConfig, matcher Matcher, metrics *PerformanceMetrics, 
 	if config.RetryMaxBackoff < config.RetryInitialBackoff {
 		return nil, fmt.Errorf("match retry max backoff must be at least initial backoff")
 	}
-	client, err := kgo.NewClient(
+	options := []kgo.Opt{
 		kgo.SeedBrokers(config.Brokers...),      // check kafka nằm ở đâu
 		kgo.ConsumerGroup(config.ConsumerGroup), // Match thuộc consumer group
 		kgo.ConsumeTopics(config.RawTopic),      // đọc topic gps.raw
 		kgo.DisableAutoCommit(),                 // Match tự quyết định lúc nào commit
 		kgo.BlockRebalanceOnPoll(),
-	)
+	}
+	if config.StartAtLatest {
+		options = append(options, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+	}
+	client, err := kgo.NewClient(options...)
 	if err != nil {
 		return nil, err
 	}

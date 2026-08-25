@@ -37,10 +37,19 @@ export type SimulatorRun = {
 }
 
 async function readRun(response: Response): Promise<SimulatorRun> {
-  const payload = (await response.json()) as SimulatorRun & { error?: string }
-  if (!response.ok) {
-    throw new Error(payload.error ?? `Simulator API trả về HTTP ${response.status}`)
+  const body = await response.text()
+  let payload: (SimulatorRun & { error?: string }) | null = null
+  if (body.trim()) {
+    try {
+      payload = JSON.parse(body) as SimulatorRun & { error?: string }
+    } catch {
+      throw new Error(`Simulator API trả về dữ liệu không hợp lệ (HTTP ${response.status})`)
+    }
   }
+  if (!response.ok) {
+    throw new Error(payload?.error ?? `Simulator API trả về HTTP ${response.status}`)
+  }
+  if (!payload) throw new Error("Simulator API trả về phản hồi rỗng")
   return payload
 }
 

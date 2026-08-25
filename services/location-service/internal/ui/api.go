@@ -62,7 +62,9 @@ type tile38Object struct {
 func NewHandler(config Config) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ui/graph-edges", graphEdges(config))
-	mux.HandleFunc("POST /ui/traffic/query", trafficQuery(config))
+	mux.HandleFunc("POST /ui/traffic/query", trafficQuery(config, false))
+	mux.HandleFunc("POST /ui/manager/traffic/query", trafficQuery(config, true))
+	mux.HandleFunc("GET /ui/manager/traffic/snapshot", managerTrafficSnapshot(config))
 	mux.HandleFunc("POST /ui/input-filter/preview", inputFilterPreview())
 	mux.HandleFunc("POST /ui/map-match/graphhopper", graphHopperMapMatch(config.Matcher))
 	if config.E2ETest != nil {
@@ -76,19 +78,11 @@ func inputFilterPreview() http.HandlerFunc {
 	return func(responseWriter http.ResponseWriter, request *http.Request) {
 		request.Body = http.MaxBytesReader(responseWriter, request.Body, 1<<20)
 		decisions := make([]location.CSVDecision, 0)
-		matchingCandidates := 0
-		lifecycleControls := 0
 		stats, inputError := location.ProcessCSVWithDecisions(
 			request.Body,
 			func(location.CanonicalEvent) {},
 			func(decision location.CSVDecision) {
 				decisions = append(decisions, decision)
-				if decision.Event != nil && decision.Event.MatchingCandidate {
-					matchingCandidates++
-				}
-				if decision.Event != nil && decision.Event.LifecycleControl {
-					lifecycleControls++
-				}
 			},
 		)
 		if inputError != nil {
@@ -97,19 +91,71 @@ func inputFilterPreview() http.HandlerFunc {
 			})
 			return
 		}
+		tripGateFiltered := applyPreviewTripGate(decisions)
+		matchingCandidates := 0
+		lifecycleControls := 0
+		for _, decision := range decisions {
+			if decision.Event != nil && decision.Event.MatchingCandidate {
+				matchingCandidates++
+			}
+			if decision.Event != nil && decision.Event.LifecycleControl {
+				lifecycleControls++
+			}
+		}
 		writeJSON(responseWriter, http.StatusOK, InputFilterPreviewResponse{
 			Stats: InputFilterPreviewStats{
 				Received:                   stats.Received,
-				Accepted:                   stats.Received - stats.Filtered - stats.Rejected,
+				Accepted:                   stats.Received - stats.Filtered - stats.Rejected - tripGateFiltered,
 				MatchingCandidates:         matchingCandidates,
 				LifecycleControls:          lifecycleControls,
-				Filtered:                   stats.Filtered,
+				Filtered:                   stats.Filtered + tripGateFiltered,
 				Rejected:                   stats.Rejected,
 				FilteredHorizontalAccuracy: stats.FilteredHorizontalAccuracy,
 			},
 			Decisions: decisions,
 		})
 	}
+}
+
+type previewEventKey struct {
+	driverID   string
+	recordedAt int64
+}
+
+func applyPreviewTripGate(decisions []location.CSVDecision) int {
+	gate := location.NewTripGateStore()
+	decisionByEvent := make(map[previewEventKey]int)
+	filtered := 0
+	for index := range decisions {
+		decision := &decisions[index]
+		if decision.Event == nil || decision.Decision != "accepted" {
+			continue
+		}
+		event := *decision.Event
+		key := previewEventKey{driverID: event.DriverID, recordedAt: event.RecordedAt.UnixNano()}
+		if event.MatchingCandidate {
+			decisionByEvent[key] = index
+		}
+		action := gate.Handle(event, nil)
+		if !event.LifecycleControl {
+			continue
+		}
+		for _, resolved := range action.Resolved {
+			if !resolved.MatchingCandidate {
+				continue
+			}
+			resolvedKey := previewEventKey{driverID: resolved.DriverID, recordedAt: resolved.RecordedAt.UnixNano()}
+			resolvedIndex, ok := decisionByEvent[resolvedKey]
+			if !ok || decisions[resolvedIndex].Decision != "accepted" {
+				continue
+			}
+			decisions[resolvedIndex].Decision = "filtered"
+			decisions[resolvedIndex].Reason = "trip_gate_cancelled_before_start"
+			decisions[resolvedIndex].Event.MatchingCandidate = false
+			filtered++
+		}
+	}
+	return filtered
 }
 
 func graphHopperMapMatch(matcher PreviewMatcher) http.HandlerFunc {

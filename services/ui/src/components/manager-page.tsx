@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   Activity,
   Car,
@@ -10,39 +10,27 @@ import {
   LoaderCircle,
   MapPinned,
   MousePointer2,
-  Play,
   RefreshCw,
   Route,
   Settings2,
-  Square,
   Wrench,
   X,
 } from "lucide-react"
 
 import { CitySwitcher } from "@/components/city-switcher"
 import { MapCanvas, type DebugMapPoint } from "@/components/map-canvas"
-import { CITIES, type CityId } from "@/data/cities"
+import type { CityId } from "@/data/cities"
 import { createE2ERun, getE2ERun, type E2ERun } from "@/data/e2e-test"
-import { bridgeScenarioCSV, previewInputFilter, type InputFilterPreview } from "@/data/input-filter"
+import { bridgeScenarioCSV, congestionPrimaryCSV, previewInputFilter, type InputFilterPreview } from "@/data/input-filter"
 import { runGraphHopperMapMatch, type MapMatchRequest, type MapMatchResult } from "@/data/map-match"
-import {
-  getCurrentSimulatorRun,
-  startSimulatorRun,
-  stopCurrentSimulatorRun,
-  type SimulatorRun,
-} from "@/data/simulator"
-import type { TrafficVehicleType } from "@/data/traffic"
+import { getManagerTrafficSnapshot, type ManagerTrafficSnapshot, type TrafficItem, type TrafficVehicleType } from "@/data/traffic"
 import { flushCongestionNow } from "@/data/traffic-performance"
 
 type MapMatchingTab = "sample" | "csv"
 type InputFilterTab = "upload" | "sample"
+type CongestionTab = "upload" | "sample"
 type InputFilterScope = "all" | "single"
 type ManagerTool = "map-matching" | "input-filter" | "congestion" | "simulator" | null
-
-const SIMULATOR_DRIVER_COUNTS = [1_000, 5_000, 10_000, 20_000, 40_000] as const
-const SIMULATOR_CONGESTION_INTERVALS = [15, 30, 60] as const
-const SIMULATOR_TERMINAL_STATUSES = new Set(["completed", "failed", "stopped"])
-const SIMULATOR_UI_REFRESH_MS = 30_000
 
 const DRIVER_COLORS = [
   "#38bdf8", "#f472b6", "#a78bfa", "#34d399", "#fbbf24",
@@ -50,16 +38,16 @@ const DRIVER_COLORS = [
 ] as const
 
 const DRIVER_SCENARIO_LABELS: Record<string, string> = {
-  "bridge-driver-01": "Sạch · nhánh cầu A",
-  "bridge-driver-02": "Sạch · cách xe 01 6 m",
-  "bridge-driver-03": "hAcc 16–20 m · vẫn hợp lệ",
-  "bridge-driver-04": "1 điểm hAcc 35 m",
-  "bridge-driver-05": "1 điểm hAcc 45 m",
-  "bridge-driver-06": "1 điểm OFFLINE · vẫn đủ match",
-  "bridge-driver-07": "4 điểm OFFLINE · không đủ match",
-  "bridge-driver-08": "ONLINE/OFFLINE/hAcc · không đủ match",
-  "bridge-driver-09": "Sạch · nhánh ngược/song song",
-  "bridge-driver-10": "Nhánh song song · GPS lệch 100 m + ONLINE",
+  "bridge-driver-01": "Xe máy · cầu vượt",
+  "bridge-driver-02": "Xe máy · đường gom",
+  "bridge-driver-03": "Xe máy · tuyến song song",
+  "bridge-driver-04": "Xe máy · đổi hướng",
+  "bridge-driver-05": "Xe máy · GPS nhiễu nhẹ",
+  "bridge-driver-06": "Ô tô · cầu vượt",
+  "bridge-driver-07": "Ô tô · đường gom",
+  "bridge-driver-08": "Ô tô · tuyến song song",
+  "bridge-driver-09": "Ô tô · đổi hướng",
+  "bridge-driver-10": "Ca khó · GPS bị lọc",
 }
 
 const HARD_MAP_MATCH_DRIVER_ID = "bridge-driver-10"
@@ -76,9 +64,10 @@ const CSV_COLUMNS = [
 ] as const
 
 const FILTER_REASON_LABELS: Record<string, string> = {
-  matching_candidate: "Đủ điều kiện Map Matching",
-  lifecycle_control: "ONLINE → Trip Gate",
-  status_not_in_trip: "Trạng thái không được xử lý",
+  matching_candidate: "Đủ điều kiện đi Map Matching",
+  lifecycle_control: "ONLINE → kết thúc chuyến, chuyển sang Trip Gate",
+  status_not_in_trip: "Trạng thái không phải IN TRIP nên bị lọc",
+  trip_gate_cancelled_before_start: "Trip Gate hủy vì tài xế chuyển ONLINE trước khi chuyến được xác nhận",
   unknown_vehicle_type: "Loại xe không hỗ trợ",
   invalid_horizontal_accuracy: "Horizontal accuracy không hợp lệ",
   horizontal_accuracy_above_20m: "Horizontal accuracy vượt 20 m",
@@ -114,6 +103,31 @@ function matchingRequestFromFilterPreview(preview: InputFilterPreview, driverID:
       speed_mps: event.speed ?? 0,
       recorded_at: event.recorded_at,
     })),
+  }
+}
+
+function congestionMetadataFromPreview(preview: InputFilterPreview) {
+  const events = preview.decisions
+    .filter((decision) => decision.reason === "matching_candidate" && decision.event)
+    .flatMap((decision) => decision.event ? [decision.event] : [])
+  if (events.length === 0) throw new Error("CSV không còn GPS hợp lệ để chạy Congestion")
+
+  const pointsByDriver = new Map<string, number>()
+  const vehicleTypes = new Set<TrafficVehicleType>()
+  for (const event of events) {
+    pointsByDriver.set(event.driver_id, (pointsByDriver.get(event.driver_id) ?? 0) + 1)
+    if (event.vehicle_type === "bike" || event.vehicle_type === "car") vehicleTypes.add(event.vehicle_type)
+  }
+  if (pointsByDriver.size > 60) throw new Error("Mỗi lần demo Congestion chỉ nhận tối đa 60 tài xế")
+  const shortDriver = [...pointsByDriver].find(([, pointCount]) => pointCount < 5)
+  if (shortDriver) throw new Error(`${shortDriver[0]} chỉ có ${shortDriver[1]} GPS hợp lệ; mỗi tài xế cần ít nhất 5 điểm`)
+  if (vehicleTypes.size !== 1) throw new Error("Một file Congestion chỉ được chứa một loại phương tiện")
+
+  return {
+    driverCount: pointsByDriver.size,
+    pointCount: events.length,
+    vehicleType: [...vehicleTypes][0],
+    focus: [events[0].lng, events[0].lat] as [number, number],
   }
 }
 
@@ -224,13 +238,14 @@ function VehicleSwitcher({ value, onChange }: { value: TrafficVehicleType; onCha
   return <div className="flex gap-1" role="group" aria-label="Chọn loại phương tiện">{(["bike", "car"] as const).map((type) => <button key={type} type="button" onClick={() => onChange(type)} aria-pressed={value === type} className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${value === type ? "bg-emerald-300 text-emerald-950" : "bg-slate-800 text-slate-300"}`}>{type === "bike" ? <Settings2 className="h-3.5 w-3.5" /> : <Car className="h-3.5 w-3.5" />}{type === "bike" ? "Xe máy" : "Ô tô"}</button>)}</div>
 }
 
-export function ManagerPage() {
+export function ManagerPage({ initialTool = null }: { initialTool?: ManagerTool }) {
   const [city, setCity] = useState<CityId>("hanoi")
   const [vehicleType, setVehicleType] = useState<TrafficVehicleType>("bike")
   const [toolsOpen, setToolsOpen] = useState(false)
-  const [activeTool, setActiveTool] = useState<ManagerTool>(null)
+  const [activeTool, setActiveTool] = useState<ManagerTool>(initialTool)
   const [tab, setTab] = useState<MapMatchingTab>("sample")
   const [filterTab, setFilterTab] = useState<InputFilterTab>("sample")
+  const [congestionTab, setCongestionTab] = useState<CongestionTab>("sample")
   const [filterScope, setFilterScope] = useState<InputFilterScope>("all")
   const [selectedFilterDriverID, setSelectedFilterDriverID] = useState("")
   const [csvRequest, setCSVRequest] = useState<MapMatchRequest | null>(null)
@@ -246,70 +261,35 @@ export function ManagerPage() {
   const [congestionRun, setCongestionRun] = useState<E2ERun | null>(null)
   const [congestionRunning, setCongestionRunning] = useState(false)
   const [congestionMessage, setCongestionMessage] = useState("")
-  const [simulatorDriverCount, setSimulatorDriverCount] = useState(1_000)
-  const [simulatorCongestionSeconds, setSimulatorCongestionSeconds] = useState(30)
-  const [simulatorRun, setSimulatorRun] = useState<SimulatorRun | null>(null)
-  const [simulatorPending, setSimulatorPending] = useState(false)
+  const [congestionCSV, setCongestionCSV] = useState("")
+  const [congestionFileName, setCongestionFileName] = useState("")
+  const [congestionPreview, setCongestionPreview] = useState<InputFilterPreview | null>(null)
+  const [congestionRunVehicleType, setCongestionRunVehicleType] = useState<TrafficVehicleType>("bike")
+  const [simulatorSnapshot, setSimulatorSnapshot] = useState<ManagerTrafficSnapshot>({ items: [] })
+  const [simulatorLoading, setSimulatorLoading] = useState(false)
+  const [simulatorReloadToken, setSimulatorReloadToken] = useState(0)
   const [simulatorMessage, setSimulatorMessage] = useState("")
 
   useEffect(() => {
+    if (activeTool !== "simulator") return
     const controller = new AbortController()
-    void getCurrentSimulatorRun(controller.signal).then((run) => {
-      setSimulatorRun(run)
-      setSimulatorDriverCount(run.input.driver_count)
-    }).catch(() => {})
-    return () => controller.abort()
-  }, [])
-
-  useEffect(() => {
-    if (!simulatorRun || SIMULATOR_TERMINAL_STATUSES.has(simulatorRun.status)) return
-    const controller = new AbortController()
-    let timeoutID = 0
-    const poll = async () => {
-      try {
-        const run = await getCurrentSimulatorRun(controller.signal)
-        if (controller.signal.aborted) return
-        setSimulatorRun(run)
-        if (run.status === "failed") setError(run.error || "Simulator không hoàn thành được kịch bản giờ cao điểm")
-        if (SIMULATOR_TERMINAL_STATUSES.has(run.status)) return
-      } catch (pollError) {
-        if (!controller.signal.aborted) setError(pollError instanceof Error ? pollError.message : "Không đọc được trạng thái Simulator")
-      }
-      if (!controller.signal.aborted) timeoutID = window.setTimeout(poll, SIMULATOR_UI_REFRESH_MS)
-    }
-    timeoutID = window.setTimeout(poll, SIMULATOR_UI_REFRESH_MS)
+    setSimulatorLoading(true)
+    setSimulatorMessage("")
+    setError("")
+    void getManagerTrafficSnapshot(city, vehicleType, controller.signal).then((snapshot) => {
+      if (controller.signal.aborted) return
+      setSimulatorSnapshot(snapshot)
+      setSimulatorMessage(`Đã đọc ${snapshot.items.length.toLocaleString("vi-VN")} đoạn có dữ liệu từ Tile38`)
+      if (snapshot.focus) setFocus(snapshot.focus)
+    }).catch((snapshotError) => {
+      if (!controller.signal.aborted) setError(snapshotError instanceof Error ? snapshotError.message : "Không đọc được dữ liệu Simulator từ Tile38")
+    }).finally(() => {
+      if (!controller.signal.aborted) setSimulatorLoading(false)
+    })
     return () => {
       controller.abort()
-      window.clearTimeout(timeoutID)
     }
-  }, [simulatorRun?.id, simulatorRun?.status])
-
-  useEffect(() => {
-    if (simulatorRun?.status !== "running" || simulatorRun.phase !== "running_load") return
-    let cancelled = false
-    let flushing = false
-    const flush = async () => {
-      if (flushing) return
-      flushing = true
-      try {
-        await flushCongestionNow()
-        if (!cancelled) {
-          setSimulatorMessage(`Đã tính Congestion lúc ${new Date().toLocaleTimeString("vi-VN")}`)
-          setTrafficRefreshToken((token) => token + 1)
-        }
-      } catch (flushError) {
-        if (!cancelled) setError(flushError instanceof Error ? flushError.message : "Không tính được Congestion")
-      } finally {
-        flushing = false
-      }
-    }
-    void flush()
-    const intervalID = window.setInterval(() => void flush(), simulatorCongestionSeconds * 1_000)
-    return () => {
-      cancelled = true
-      window.clearInterval(intervalID)
-    }
-  }, [simulatorCongestionSeconds, simulatorRun?.phase, simulatorRun?.status])
+  }, [activeTool, city, simulatorReloadToken, vehicleType])
 
   useEffect(() => {
     const runID = congestionRun?.run_id
@@ -331,11 +311,32 @@ export function ManagerPage() {
         const matchedStage = nextRun.stages.find((stage) => stage.key === "kafka_matched")
         if (matchedStage?.status === "complete") {
           setCongestionMessage(`${matchedStage.count}/${matchedStage.expected} điểm đã qua GraphHopper · đang tính Congestion`)
-          await flushCongestionNow()
-          if (cancelled) return
-          setCongestionRun(await getE2ERun(activeRunID))
+          let finalRun = nextRun
+          for (let attempt = 0; !cancelled && attempt < 20; attempt++) {
+            await flushCongestionNow()
+            if (cancelled) return
+            finalRun = await getE2ERun(activeRunID)
+            if (finalRun.status === "complete") break
+            await new Promise((resolve) => window.setTimeout(resolve, 150))
+          }
+          setCongestionRun(finalRun)
           setCongestionRunning(false)
-          setCongestionMessage("Đã xuất bản Congestion từ fixture vào Tile38 và cập nhật màu bản đồ")
+          const prefix = `${congestionRunVehicleType}_`
+          const tileStatus = typeof finalRun.tile38?.[`${prefix}traffic_status`] === "string" ? finalRun.tile38[`${prefix}traffic_status`] as string : ""
+          const driverCount = typeof finalRun.tile38?.[`${prefix}driver_count`] === "number" ? finalRun.tile38[`${prefix}driver_count`] as number : 0
+          const minimumDrivers = typeof finalRun.tile38?.[`${prefix}minimum_driver_count`] === "number" ? finalRun.tile38[`${prefix}minimum_driver_count`] as number : 0
+          const dataSufficient = finalRun.tile38?.[`${prefix}data_sufficient`] === 1
+          if (!dataSufficient) {
+            setCongestionMessage(`Đã xác định đoạn đường nhưng chưa đủ dữ liệu: ${driverCount}/${minimumDrivers || "?"} tài xế`)
+            setTrafficRefreshToken((token) => token + 1)
+            return
+          }
+          if (!tileStatus) {
+            setError("Congestion đã tính nhưng UI chưa đọc được trạng thái từ Tile38 cho traversal đã chọn")
+            setCongestionMessage("")
+            return
+          }
+          setCongestionMessage(`Đã cập nhật Tile38: ${tileStatus} · ${driverCount} tài xế`)
           setTrafficRefreshToken((token) => token + 1)
           return
         }
@@ -357,7 +358,7 @@ export function ManagerPage() {
       cancelled = true
       if (timeoutID !== undefined) window.clearTimeout(timeoutID)
     }
-  }, [congestionRun?.run_id, congestionRunning])
+  }, [congestionRun?.run_id, congestionRunVehicleType, congestionRunning])
 
   async function executeMatching(request: MapMatchRequest) {
     setLoading(true)
@@ -441,63 +442,54 @@ export function ManagerPage() {
     }
   }
 
-  async function handleCongestionScenario() {
+  async function handleCongestionCSVFile(file: File | undefined) {
+    setCongestionCSV("")
+    setCongestionFileName(file?.name ?? "")
+    setCongestionPreview(null)
+    setCongestionRun(null)
+    setCongestionMessage("")
+    setError("")
+    if (!file) return
+    try {
+      const csv = await file.text()
+      const preview = await previewInputFilter(csv)
+      const metadata = congestionMetadataFromPreview(preview)
+      setCongestionCSV(csv)
+      setCongestionPreview(preview)
+      setVehicleType(metadata.vehicleType)
+      setCongestionRunVehicleType(metadata.vehicleType)
+      setFocus(metadata.focus)
+    } catch (fileError) {
+      setError(fileError instanceof Error ? fileError.message : "Không đọc được file Congestion")
+    }
+  }
+
+  async function handleCongestionScenario(csv: string) {
     setError("")
     setCongestionMessage("")
     setCongestionRun(null)
     setCongestionRunning(true)
-    setCity("hanoi")
-    setVehicleType("bike")
-    setFocus(BRIDGE_SCENARIO_FOCUS)
     try {
+      const preview = csv === congestionCSV && congestionPreview ? congestionPreview : await previewInputFilter(csv)
+      const metadata = congestionMetadataFromPreview(preview)
+      const builtInScenario = csv === congestionPrimaryCSV
+      if (builtInScenario) setCity("hanoi")
+      setVehicleType(metadata.vehicleType)
+      setCongestionRunVehicleType(metadata.vehicleType)
+      setFocus(metadata.focus)
       const run = await createE2ERun({
-        csv: bridgeScenarioCSV,
-        city: "hanoi",
-        driverCount: 10,
+        csv,
+        city: builtInScenario ? "hanoi" : city,
+        driverCount: metadata.driverCount,
         preserveSourceDrivers: true,
       })
       setCongestionRun(run)
-      setCongestionMessage("Đã publish dữ liệu sau canonical · đang chờ GraphHopper")
+      setCongestionMessage(
+        `Đã publish ${metadata.pointCount} GPS + ${metadata.driverCount} tín hiệu kết thúc chuyến vào Kafka raw · đang chờ GraphHopper`,
+      )
     } catch (requestError) {
       setCongestionRunning(false)
-      setError(requestError instanceof Error ? requestError.message : "Không chạy được fixture qua pipeline Congestion")
-    }
-  }
-
-  async function handleSimulatorStart() {
-    setSimulatorPending(true)
-    setSimulatorMessage("")
-    setError("")
-    setFocus(null)
-    try {
-      const run = await startSimulatorRun({
-        city: "all",
-        driver_count: simulatorDriverCount,
-        duration_seconds: 300,
-        requests_per_minute: 30,
-        bike_percent: 50,
-        scenario: "rush_hour",
-        seed: 42,
-      })
-      setSimulatorRun(run)
-      setSimulatorMessage("Đang chuẩn bị tuyến đường cho kịch bản giờ cao điểm")
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Không khởi động được Simulator")
-    } finally {
-      setSimulatorPending(false)
-    }
-  }
-
-  async function handleSimulatorStop() {
-    setSimulatorPending(true)
-    setError("")
-    try {
-      setSimulatorRun(await stopCurrentSimulatorRun())
-      setSimulatorMessage("Đã gửi yêu cầu dừng Simulator")
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Không dừng được Simulator")
-    } finally {
-      setSimulatorPending(false)
+      setError(requestError instanceof Error ? requestError.message : "Không chạy được CSV qua pipeline Congestion")
     }
   }
 
@@ -517,7 +509,7 @@ export function ManagerPage() {
       longitude: decision.event.lng,
       latitude: decision.event.lat,
       decision: decision.decision,
-      reason: decision.reason,
+      reason: FILTER_REASON_LABELS[decision.reason] ?? decision.reason,
       driverID: decision.event.driver_id,
       color: driverColor(decision.event.driver_id, filterDriverIDs),
       pointRadius: 6,
@@ -525,12 +517,68 @@ export function ManagerPage() {
   })
   const congestionRawStage = congestionRun?.stages.find((stage) => stage.key === "kafka_raw")
   const congestionMatchedStage = congestionRun?.stages.find((stage) => stage.key === "kafka_matched")
+  const congestionPreviewEvents = congestionPreview?.decisions
+    .filter((decision) => decision.reason === "matching_candidate" && decision.event)
+    .flatMap((decision) => decision.event ? [decision.event] : []) ?? []
+  const congestionPreviewDriverCount = new Set(congestionPreviewEvents.map((event) => event.driver_id)).size
   const congestionTile = congestionRun?.tile38
+  const congestionVehiclePrefix = `${congestionRunVehicleType}_`
   const congestionTileName = typeof congestionTile?.name === "string" ? congestionTile.name : ""
-  const congestionTileStatus = typeof congestionTile?.bike_traffic_status === "string" ? congestionTile.bike_traffic_status : ""
-  const congestionTileDriverCount = typeof congestionTile?.bike_driver_count === "number" ? congestionTile.bike_driver_count : null
-  const congestionTileCurrentSpeed = typeof congestionTile?.bike_current_speed === "number" ? congestionTile.bike_current_speed : null
-  const congestionTileReferenceSpeed = typeof congestionTile?.bike_reference_speed === "number" ? congestionTile.bike_reference_speed : null
+  const congestionTileStatus = typeof congestionTile?.[`${congestionVehiclePrefix}traffic_status`] === "string" ? congestionTile[`${congestionVehiclePrefix}traffic_status`] as string : ""
+  const congestionTileDriverCount = typeof congestionTile?.[`${congestionVehiclePrefix}driver_count`] === "number" ? congestionTile[`${congestionVehiclePrefix}driver_count`] as number : null
+  const congestionTileCurrentSpeed = typeof congestionTile?.[`${congestionVehiclePrefix}current_speed`] === "number" ? congestionTile[`${congestionVehiclePrefix}current_speed`] as number : null
+  const congestionTileReferenceSpeed = typeof congestionTile?.[`${congestionVehiclePrefix}reference_speed`] === "number" ? congestionTile[`${congestionVehiclePrefix}reference_speed`] as number : null
+  const congestionTraversalFromRun = congestionRun?.stages
+    .find((stage) => stage.key === "kafka_matched")
+    ?.details?.traversals
+  const congestionSelectedTraversalKey = typeof congestionTraversalFromRun === "object" && congestionTraversalFromRun !== null && "selected_traversal_key" in congestionTraversalFromRun
+    ? Number((congestionTraversalFromRun as { selected_traversal_key?: unknown }).selected_traversal_key)
+    : null
+  const congestionTraversalCounts = typeof congestionTraversalFromRun === "object" && congestionTraversalFromRun !== null && "counts_by_traversal" in congestionTraversalFromRun
+    ? (congestionTraversalFromRun as { counts_by_traversal?: unknown }).counts_by_traversal
+    : null
+  const congestionMatchedTraversalKeys = Array.isArray(congestionTraversalCounts)
+    ? [...new Set(congestionTraversalCounts.flatMap((entry) => {
+      if (typeof entry !== "object" || entry === null || !("traversal_key" in entry)) return []
+      const key = Number((entry as { traversal_key?: unknown }).traversal_key)
+      return Number.isSafeInteger(key) && key >= 0 ? [key] : []
+    }))]
+    : typeof congestionTraversalCounts === "object" && congestionTraversalCounts !== null
+      ? Object.keys(congestionTraversalCounts)
+        .map(Number)
+        .filter((key) => Number.isSafeInteger(key) && key >= 0)
+      : []
+  const congestionTrafficKeys = congestionMatchedTraversalKeys.length > 0
+    ? congestionMatchedTraversalKeys
+    : typeof congestionSelectedTraversalKey === "number" && Number.isSafeInteger(congestionSelectedTraversalKey) && congestionSelectedTraversalKey >= 0
+      ? [congestionSelectedTraversalKey]
+      : []
+  const congestionOverrideTraversalKey = typeof congestionSelectedTraversalKey === "number" && Number.isSafeInteger(congestionSelectedTraversalKey) && congestionSelectedTraversalKey >= 0
+    ? congestionSelectedTraversalKey
+    : congestionTrafficKeys[0]
+  const congestionOverrideItems: TrafficItem[] = congestionTileStatus && congestionOverrideTraversalKey !== undefined
+    ? [{
+      traversal_key: congestionOverrideTraversalKey,
+      vehicle_type: congestionRunVehicleType,
+      traffic_status: congestionTileStatus as TrafficItem["traffic_status"],
+      raw_traffic_status: typeof congestionTile?.[`${congestionVehiclePrefix}raw_traffic_status`] === "string" ? congestionTile[`${congestionVehiclePrefix}raw_traffic_status`] as TrafficItem["traffic_status"] : undefined,
+      current_speed: congestionTileCurrentSpeed ?? undefined,
+      reference_speed: congestionTileReferenceSpeed ?? undefined,
+      ratio: typeof congestionTile?.[`${congestionVehiclePrefix}ratio`] === "number" ? congestionTile[`${congestionVehiclePrefix}ratio`] as number : undefined,
+      score: typeof congestionTile?.[`${congestionVehiclePrefix}score`] === "number" ? congestionTile[`${congestionVehiclePrefix}score`] as number : undefined,
+      driver_count: congestionTileDriverCount ?? undefined,
+      minimum_driver_count: typeof congestionTile?.[`${congestionVehiclePrefix}minimum_driver_count`] === "number" ? congestionTile[`${congestionVehiclePrefix}minimum_driver_count`] as number : undefined,
+      window_seconds: typeof congestionTile?.window_seconds === "number" ? congestionTile.window_seconds : undefined,
+      update_interval_seconds: typeof congestionTile?.update_interval_seconds === "number" ? congestionTile.update_interval_seconds : undefined,
+      data_sufficient: typeof congestionTile?.[`${congestionVehiclePrefix}data_sufficient`] === "number" ? congestionTile[`${congestionVehiclePrefix}data_sufficient`] === 1 : undefined,
+      updated_at: typeof congestionTile?.[`${congestionVehiclePrefix}updated_at`] === "number" ? congestionTile[`${congestionVehiclePrefix}updated_at`] as number : undefined,
+      status_updated_at: typeof congestionTile?.[`${congestionVehiclePrefix}status_updated_at`] === "number" ? congestionTile[`${congestionVehiclePrefix}status_updated_at`] as number : undefined,
+    }]
+    : []
+  const simulatorTrafficKeys = useMemo(() => simulatorSnapshot.items.map((item) => item.traversal_key), [simulatorSnapshot.items])
+  const simulatorKnownCount = simulatorSnapshot.items.length
+  const simulatorSufficientCount = simulatorSnapshot.items.filter((item) => item.data_sufficient === true).length
+  const simulatorDriverObservations = simulatorSnapshot.items.reduce((total, item) => total + (item.driver_count ?? 0), 0)
 
   function handleCityChange(nextCity: CityId) {
     setCity(nextCity)
@@ -567,7 +615,11 @@ export function ManagerPage() {
         showTrafficDetails={activeTool === "congestion" || activeTool === "simulator"}
         showTrafficLegend={false}
         trafficMode={activeTool === "congestion" || activeTool === "simulator" ? "live" : "off"}
-        trafficRefreshMs={activeTool === "simulator" ? SIMULATOR_UI_REFRESH_MS : 86_400_000}
+        trafficDemoVariant="default"
+        trafficTraversalKeys={activeTool === "congestion" ? congestionTrafficKeys : activeTool === "simulator" ? simulatorTrafficKeys : null}
+        trafficOverrideItems={activeTool === "congestion" ? congestionOverrideItems : activeTool === "simulator" ? simulatorSnapshot.items : null}
+        trafficOverlayItems={null}
+        trafficRefreshMs={86_400_000}
         trafficRefreshToken={activeTool === "congestion" || activeTool === "simulator" ? trafficRefreshToken : null}
         trafficVehicleType={vehicleType}
         prioritizeInteraction
@@ -583,7 +635,7 @@ export function ManagerPage() {
         <header className="flex items-start justify-between gap-3 border-b border-white/10 pb-4">
           <div className="flex items-center gap-3">
             <span className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${activeTool === "map-matching" ? "bg-violet-300 text-violet-950" : activeTool === "input-filter" ? "bg-amber-300 text-amber-950" : activeTool === "simulator" ? "bg-sky-300 text-sky-950" : "bg-rose-300 text-rose-950"}`}>{activeTool === "map-matching" ? <MapPinned className="h-5 w-5" /> : activeTool === "input-filter" ? <Filter className="h-5 w-5" /> : activeTool === "simulator" ? <Gauge className="h-5 w-5" /> : <Activity className="h-5 w-5" />}</span>
-            <div><h1 className="text-base font-bold">{activeTool === "map-matching" ? "Map Matching" : activeTool === "input-filter" ? "Lọc GPS đầu vào" : activeTool === "simulator" ? "Simulator" : "Congestion"}</h1><p className="mt-0.5 text-[11px] text-slate-400">{activeTool === "map-matching" ? "GPS thô → tuyến đường đã khớp" : activeTool === "input-filter" ? "Case khó · cầu vượt và đường song song" : activeTool === "simulator" ? "Kịch bản giờ cao điểm · xe máy và ô tô 50/50" : "Trạng thái từng đoạn đường tại thời điểm hiện tại"}</p></div>
+            <div><h1 className="text-base font-bold">{activeTool === "map-matching" ? "Map Matching" : activeTool === "input-filter" ? "Lọc GPS đầu vào" : activeTool === "simulator" ? "Simulator" : "Congestion"}</h1><p className="mt-0.5 text-[11px] text-slate-400">{activeTool === "map-matching" ? "GPS thô → tuyến đường đã khớp" : activeTool === "input-filter" ? "Case khó · cầu vượt và đường song song" : activeTool === "simulator" ? "Giám sát dữ liệu Simulator trong Tile38" : "Trạng thái từng đoạn đường tại thời điểm hiện tại"}</p></div>
           </div>
           <button type="button" onClick={() => setActiveTool(null)} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-slate-800 text-slate-300 transition hover:bg-slate-700" aria-label="Đóng công cụ"><X className="h-4 w-4" /></button>
         </header>
@@ -594,13 +646,13 @@ export function ManagerPage() {
           {tab === "sample" ? <div className="mt-4">
             <div className="rounded-2xl bg-gradient-to-br from-violet-300/15 to-sky-300/5 p-4 ring-1 ring-violet-300/20">
               <div className="flex items-center gap-2 text-xs font-bold text-violet-200"><Route className="h-4 w-4" />bridge-driver-10 · ca khó</div>
-              <p className="mt-2 text-[11px] leading-5 text-slate-400">Xe chạy trên nhánh đường song song của cầu vượt Ngã Tư Sở. Dùng đúng dữ liệu trong <strong className="text-slate-200">demo_10_drivers_bridge.csv</strong>, không tạo GPS riêng ở frontend.</p>
+              <p className="mt-2 text-[11px] leading-5 text-slate-400">GPS chạy gần cầu vượt và đường song song. Hai điểm chất lượng kém bị lọc trước khi các điểm còn lại đi qua GraphHopper.</p>
               <div className="mt-3 grid grid-cols-3 gap-1.5 text-center text-[9px]">
                 <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-sky-200"><strong className="block text-sm">8</strong>GPS đầu vào</span>
                 <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-rose-200"><strong className="block text-sm">2</strong>bị chặn</span>
                 <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-emerald-200"><strong className="block text-sm">6</strong>đi Map Matching</span>
               </div>
-              <p className="mt-3 text-[10px] leading-4 text-slate-500">Backend chặn 1 GPS hAcc 100 m lệch thực khoảng 100 m và 1 điểm ONLINE dừng ven đường trước khi gọi GraphHopper.</p>
+              <p className="mt-3 text-[10px] leading-4 text-slate-500">Nguồn: demo_10_drivers_bridge.csv</p>
             </div>
             <button type="button" onClick={() => void handleHardScenarioMatching()} disabled={loading} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-300 px-4 py-3.5 text-sm font-bold text-emerald-950 shadow-lg shadow-emerald-950/20 transition hover:bg-emerald-200 disabled:opacity-60">{loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Route className="h-4 w-4" />}{loading ? "Đang lọc và khớp tuyến..." : "Lọc và chạy Map Matching"}</button>
           </div> : <div className="mt-4">
@@ -627,8 +679,8 @@ export function ManagerPage() {
             <button type="button" onClick={() => void handleInputFilterPreview(filterCSV)} disabled={!filterCSV || loading} className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-300 px-4 py-3.5 text-sm font-bold text-amber-950 transition hover:bg-amber-200 disabled:cursor-not-allowed disabled:opacity-35">{loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Filter className="h-4 w-4" />}{loading ? "Đang kiểm tra..." : "Kiểm tra file GPS"}</button>
           </div> : <div className="mt-4">
             <div className="rounded-2xl bg-gradient-to-br from-amber-300/15 to-sky-300/5 p-4 ring-1 ring-amber-300/20">
-              <div className="flex items-center gap-2 text-xs font-bold text-amber-200"><Route className="h-4 w-4" />demo_10_drivers_bridge.csv</div>
-              <p className="mt-2 text-[11px] leading-5 text-slate-400">80 GPS point lấy từ ba nhánh đường GraphHopper thật quanh cầu vượt: 10 tài xế × 8 điểm, vị trí và tình trạng của từng xe khác nhau.</p>
+              <div className="flex items-center gap-2 text-xs font-bold text-amber-200"><Route className="h-4 w-4" />Cầu vượt và đường song song</div>
+              <p className="mt-2 text-[11px] leading-5 text-slate-400">Mười tài xế, mỗi tài xế 8 GPS. Kịch bản thể hiện rõ điểm hợp lệ, điểm bị lọc và dữ liệu đi tiếp sang Map Matching.</p>
               <div className="mt-3 rounded-xl bg-slate-950/60 px-3 py-2 text-[10px] leading-4 text-slate-400"><strong className="text-slate-200">Luật production:</strong> horizontal accuracy ≤ 20 m; đồng thời kiểm tra status, loại xe, speed accuracy và vertical accuracy.</div>
             </div>
             <button type="button" onClick={() => void handleInputFilterPreview(bridgeScenarioCSV, "single")} disabled={loading} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-300 px-4 py-3.5 text-sm font-bold text-amber-950 transition hover:bg-amber-200 disabled:opacity-60">{loading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Filter className="h-4 w-4" />}{loading ? "Đang lọc..." : "Chạy kịch bản lọc"}</button>
@@ -643,28 +695,58 @@ export function ManagerPage() {
               <button type="button" onClick={() => setFilterScope("single")} aria-pressed={filterScope === "single"} className={`rounded-lg px-3 py-2 text-[10px] font-semibold transition ${filterScope === "single" ? "bg-white text-slate-950" : "text-slate-400 hover:text-white"}`}>Một tài xế</button>
             </div>
             {filterScope === "single" ? <select value={selectedFilterDriverID} onChange={(event) => setSelectedFilterDriverID(event.target.value)} className="mt-2 w-full rounded-xl border border-white/10 bg-slate-900 px-3 py-2.5 text-xs text-slate-200 outline-none focus:border-amber-300" aria-label="Chọn tài xế">{filterDriverIDs.map((driverID) => <option key={driverID} value={driverID}>{driverID}</option>)}</select> : null}
-            <div className="mt-3 grid gap-1.5">{filterDriverIDs.map((driverID) => <span key={driverID} className={`flex items-center gap-1.5 text-[9px] ${filterScope === "single" && driverID !== selectedFilterDriverID ? "opacity-30" : "text-slate-400"}`}><i className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: driverColor(driverID, filterDriverIDs) }} /><strong className="text-slate-300">{driverID.replace("bridge-driver-", "Xe ")}</strong><span className="truncate">· {DRIVER_SCENARIO_LABELS[driverID] ?? "Kịch bản upload"}</span></span>)}</div>
+            <div className="mt-3 grid gap-1.5">{filterDriverIDs.map((driverID) => <span key={driverID} className={`flex items-center gap-1.5 text-[9px] ${filterScope === "single" && driverID !== selectedFilterDriverID ? "opacity-30" : "text-slate-400"}`}><i className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: driverColor(driverID, filterDriverIDs) }} /><strong className="text-slate-300">{driverID}</strong><span className="truncate">· {DRIVER_SCENARIO_LABELS[driverID] ?? "Kịch bản upload"}</span></span>)}</div>
             <div className="mt-3 flex flex-wrap items-center gap-3 text-[9px] text-slate-400"><span className="flex items-center gap-1.5"><i className="h-3 w-3 rounded-full border border-white bg-slate-500" />Đi Map Matching</span><span className="flex items-center gap-1.5"><i className="h-3 w-3 rounded-full border-2 border-rose-400 bg-slate-500 opacity-50" />GPS lỗi bị lọc</span><span className="flex items-center gap-1.5"><i className="h-3 w-3 rounded-full border-2 border-amber-400 bg-slate-500" />ONLINE → Trip Gate</span></div>
             <div className="mt-3 max-h-56 overflow-y-auto rounded-xl bg-slate-900 ring-1 ring-white/10">{visibleFilterDecisions.map((decision) => <div key={decision.row} className="grid grid-cols-[34px_1fr_auto] items-center gap-2 border-b border-white/5 px-3 py-2.5 last:border-b-0"><span className="font-mono text-[10px] text-slate-500">#{decision.row}</span><span className="min-w-0"><span className="block truncate text-[10px] font-semibold text-slate-300">{decision.event?.driver_id ?? "Không đọc được dòng CSV"}{decision.event ? ` · ${decision.event.status} · hAcc ${decision.event.horizontal_acc} m` : ""}</span><span className="mt-0.5 block truncate text-[9px] text-slate-500">{FILTER_REASON_LABELS[decision.reason] ?? decision.reason}</span></span><span className={`rounded-md px-2 py-1 text-[8px] font-bold ${decision.reason === "matching_candidate" ? "bg-emerald-300/15 text-emerald-300" : decision.reason === "lifecycle_control" ? "bg-amber-300/15 text-amber-300" : decision.decision === "filtered" ? "bg-rose-300/15 text-rose-300" : "bg-slate-700 text-slate-300"}`}>{filterDecisionLabel(decision)}</span></div>)}</div>
             <div className="mt-3 rounded-xl border border-emerald-300/20 bg-emerald-300/[0.06] p-3 text-[10px] leading-4 text-emerald-100">Dừng tại đây. {filterPreview.stats.matching_candidates} điểm IN TRIP đủ điều kiện cho Map Matching; {filterPreview.stats.lifecycle_controls} điểm ONLINE được chuyển cho Trip Gate.</div>
           </div> : <div className="mt-4 flex items-start gap-3 rounded-xl bg-slate-900/70 p-3 text-[11px] leading-5 text-slate-500"><CircleDot className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />Chọn file CSV hoặc dữ liệu mẫu để kiểm tra. Kết quả dừng trước Map Matching.</div>}
-        </> : activeTool === "congestion" ? <>
-          <div className="mt-4 rounded-2xl bg-gradient-to-br from-rose-300/15 to-amber-300/5 p-4 ring-1 ring-rose-300/20">
-            <div className="flex items-center gap-2 text-xs font-bold text-rose-200"><CircleDot className="h-4 w-4" />Congestion từ fixture đang hiển thị</div>
-            <p className="mt-2 text-[11px] leading-5 text-slate-400">Dùng đúng 80 GPS của 10 tài xế trong bước Filter: đầu tuyến chạy khoảng 8.6 m/s, sáu xe cùng bò chậm 0.5 m/s ở đoạn giữa. Backend tự tạo cả đoạn xanh và đoạn tắc.</p>
+        </> : activeTool === "simulator" ? <>
+          <div className="mt-4 rounded-2xl bg-gradient-to-br from-sky-300/15 to-violet-300/5 p-4 ring-1 ring-sky-300/20">
+            <div className="flex items-center gap-2 text-xs font-bold text-sky-200"><CircleDot className="h-4 w-4" />Tile38 Traffic Inspector</div>
+            <p className="mt-2 text-[11px] leading-5 text-slate-400">Màn hình đọc dữ liệu Simulator trong Tile38. Đoạn chưa có dữ liệu mới được giữ ở trạng thái thông thoáng.</p>
             <div className="mt-3 grid grid-cols-3 gap-1.5 text-center text-[9px]">
-              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-sky-200"><strong className="block text-sm">80</strong>GPS nguồn</span>
-              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-violet-200"><strong className="block text-sm">10</strong>tài xế</span>
-              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-emerald-200"><strong className="block text-sm">5+</strong>driver/đoạn</span>
+              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-white"><strong className="block text-sm">{simulatorSnapshot.items.length.toLocaleString("vi-VN")}</strong>Đoạn có dữ liệu</span>
+              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-emerald-200"><strong className="block text-sm">{simulatorKnownCount.toLocaleString("vi-VN")}</strong>Có trạng thái</span>
+              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-sky-200"><strong className="block text-sm">{simulatorDriverObservations.toLocaleString("vi-VN")}</strong>Phiếu tài xế</span>
             </div>
           </div>
-          <button type="button" onClick={() => void handleCongestionScenario()} disabled={congestionRunning} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-rose-300 px-4 py-3.5 text-sm font-bold text-rose-950 transition hover:bg-rose-200 disabled:cursor-wait disabled:opacity-60">{congestionRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}{congestionRunning ? "Đang chạy pipeline..." : "Chạy dữ liệu lọc → Congestion"}</button>
+          <div className="mt-4 grid grid-cols-2 gap-2 text-[10px]">
+            <div className="rounded-xl bg-slate-900 p-3 ring-1 ring-white/10"><span className="block text-slate-500">Đủ dữ liệu</span><strong className="text-base text-emerald-300">{simulatorSufficientCount.toLocaleString("vi-VN")}</strong></div>
+            <div className="rounded-xl bg-slate-900 p-3 ring-1 ring-white/10"><span className="block text-slate-500">Loại phương tiện</span><strong className="text-base text-sky-300">{vehicleType === "bike" ? "Xe máy" : "Ô tô"}</strong></div>
+          </div>
+          <button type="button" onClick={() => setSimulatorReloadToken((token) => token + 1)} disabled={simulatorLoading} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-sky-300 px-4 py-3.5 text-sm font-bold text-sky-950 disabled:opacity-50">{simulatorLoading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}{simulatorLoading ? "Đang đọc Tile38..." : "Tải lại dữ liệu Simulator"}</button>
+          {simulatorMessage ? <p className="mt-3 rounded-xl bg-sky-300/10 p-3 text-[10px] leading-4 text-sky-100 ring-1 ring-sky-300/20" role="status">{simulatorMessage}</p> : null}
+          {error ? <p className="mt-3 rounded-xl bg-rose-400/10 p-3 text-[11px] leading-5 text-rose-200 ring-1 ring-rose-300/20" role="alert">{error}</p> : null}
+          <div className="mt-3 flex items-start gap-3 rounded-xl bg-slate-900/70 p-3 text-[11px] leading-5 text-slate-500"><MousePointer2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" /><span>Bản đồ tự tới vùng có dữ liệu. Bấm đoạn có màu để xem số tài xế đóng góp, tốc độ hiện tại, tốc độ tham chiếu và thời gian cập nhật.</span></div>
+        </> : <>
+          <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-slate-900 p-1">{(["upload", "sample"] as const).map((nextTab) => <button key={nextTab} type="button" onClick={() => { setCongestionTab(nextTab); setCongestionRun(null); setCongestionMessage(""); setError("") }} className={`rounded-lg px-3 py-2.5 text-xs font-semibold transition ${congestionTab === nextTab ? "bg-white text-slate-950 shadow" : "text-slate-400 hover:text-white"}`}>{nextTab === "upload" ? "Đưa CSV vào" : "Kịch bản có sẵn"}</button>)}</div>
+          {congestionTab === "upload" ? <>
+            <label className="mt-4 flex cursor-pointer flex-col items-center gap-3 rounded-2xl border border-dashed border-rose-300/35 bg-rose-300/[0.06] px-4 py-6 text-center transition hover:border-rose-300/60 hover:bg-rose-300/10"><span className="grid h-11 w-11 place-items-center rounded-xl bg-rose-300/15"><FileUp className="h-5 w-5 text-rose-300" /></span><span><strong className="block text-sm text-rose-100">Chọn file GPS CSV</strong><small className="mt-1 block text-[10px] text-slate-500">Schema production 19 cột · tối đa 60 tài xế</small></span><input type="file" accept=".csv,text/csv" className="hidden" onChange={(event) => void handleCongestionCSVFile(event.target.files?.[0])} /></label>
+            {congestionPreview ? <div className="mt-3 rounded-xl bg-slate-900 p-3 ring-1 ring-white/10">
+              <div className="truncate text-xs font-semibold text-slate-200">{congestionFileName}</div>
+              <div className="mt-2 grid grid-cols-3 gap-2 text-center text-[9px]"><span className="rounded-lg bg-slate-950/60 p-2 text-sky-200"><strong className="block text-sm">{congestionPreview.stats.received}</strong>GPS đầu vào</span><span className="rounded-lg bg-slate-950/60 p-2 text-violet-200"><strong className="block text-sm">{congestionPreviewDriverCount}</strong>tài xế</span><span className="rounded-lg bg-slate-950/60 p-2 text-emerald-200"><strong className="block text-sm">{congestionPreviewEvents.length}</strong>GPS hợp lệ</span></div>
+            </div> : null}
+            <button type="button" onClick={() => void handleCongestionScenario(congestionCSV)} disabled={!congestionCSV || congestionRunning} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-rose-300 px-4 py-3.5 text-sm font-bold text-rose-950 transition hover:bg-rose-200 disabled:cursor-not-allowed disabled:opacity-40">{congestionRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}{congestionRunning ? "Đang chạy pipeline..." : "Chạy CSV → Congestion"}</button>
+          </> : <>
+            <div className="mt-4 rounded-2xl bg-gradient-to-br from-rose-300/15 to-amber-300/5 p-4 ring-1 ring-rose-300/20">
+              <div className="flex items-center gap-2 text-xs font-bold text-rose-200"><CircleDot className="h-4 w-4" />Hành lang ùn tắc nhiều segment</div>
+              <p className="mt-2 text-[11px] leading-5 text-slate-400">60 tài xế chạy trên tuyến thật qua nhiều đoạn đường liên tiếp. CSV đi qua lọc đầu vào, Kafka và GraphHopper trước khi thuật toán cập nhật Tile38.</p>
+              <div className="mt-3 grid grid-cols-3 gap-1.5 text-center text-[9px]"><span className="rounded-lg bg-slate-950/60 px-2 py-2 text-sky-200"><strong className="block text-sm">1.620</strong>GPS nguồn</span><span className="rounded-lg bg-slate-950/60 px-2 py-2 text-violet-200"><strong className="block text-sm">60</strong>tài xế</span><span className="rounded-lg bg-slate-950/60 px-2 py-2 text-emerald-200"><strong className="block text-sm">15–16 đoạn</strong>liên tiếp</span></div>
+            </div>
+            <button type="button" onClick={() => void handleCongestionScenario(congestionPrimaryCSV)} disabled={congestionRunning} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-rose-300 px-4 py-3.5 text-sm font-bold text-rose-950 transition hover:bg-rose-200 disabled:cursor-wait disabled:opacity-60">{congestionRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}{congestionRunning ? "Đang chạy pipeline..." : "Chạy kịch bản → Congestion"}</button>
+          </>}
           {congestionRun ? <div className="mt-3 rounded-xl bg-slate-900 p-3 text-[10px] leading-5 ring-1 ring-white/10">
             <div className="truncate font-mono text-[9px] text-slate-500">{congestionRun.run_id}</div>
             <div className="mt-1 flex justify-between text-slate-300"><span>Kafka raw</span><strong>{congestionRawStage?.count ?? 0}/{congestionRawStage?.expected ?? 0}</strong></div>
             <div className="flex justify-between text-slate-300"><span>GraphHopper → matched</span><strong>{congestionMatchedStage?.count ?? 0}/{congestionMatchedStage?.expected ?? 0}</strong></div>
           </div> : null}
           {congestionMessage ? <p className="mt-3 rounded-xl bg-emerald-300/10 p-3 text-[10px] leading-4 text-emerald-100 ring-1 ring-emerald-300/20" role="status">{congestionMessage}</p> : null}
+          {congestionRun ? <div className="mt-3 grid grid-cols-2 gap-2 text-[10px]">
+            <div className="rounded-xl bg-slate-900 p-2.5 ring-1 ring-white/10"><span className="block text-slate-500">Traversal đang đọc</span><strong className="text-slate-100">{congestionTrafficKeys[0]}</strong></div>
+            <div className="rounded-xl bg-slate-900 p-2.5 ring-1 ring-white/10"><span className="block text-slate-500">Tile38 status</span><strong className="text-slate-100">{congestionTileStatus || "—"}</strong></div>
+            <div className="rounded-xl bg-slate-900 p-2.5 ring-1 ring-white/10"><span className="block text-slate-500">Drivers</span><strong className="text-slate-100">{congestionTileDriverCount ?? "—"}</strong></div>
+            <div className="rounded-xl bg-slate-900 p-2.5 ring-1 ring-white/10"><span className="block text-slate-500">Speed</span><strong className="text-slate-100">{congestionTileCurrentSpeed == null ? "—" : `${(congestionTileCurrentSpeed * 3.6).toFixed(1)} km/h`}</strong></div>
+          </div> : null}
           {congestionTileStatus ? <div className="mt-3 rounded-xl border border-emerald-300/20 bg-slate-900 p-3 text-[10px] leading-5">
             <div className="flex items-center justify-between gap-3"><strong className="truncate text-slate-200">{congestionTileName || "Traversal đã chọn"}</strong><span className="rounded-md bg-emerald-300/15 px-2 py-0.5 font-bold text-emerald-300">{congestionTileStatus}</span></div>
             <div className="mt-1 text-slate-400">{congestionTileDriverCount ?? 0} driver · tốc độ {congestionTileCurrentSpeed?.toFixed(2) ?? "–"} / {congestionTileReferenceSpeed?.toFixed(2) ?? "–"} m/s</div>
@@ -681,48 +763,6 @@ export function ManagerPage() {
           </div>
           <button type="button" onClick={() => setTrafficRefreshToken((token) => token + 1)} className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-rose-300 px-4 py-3.5 text-sm font-bold text-rose-950 transition hover:bg-rose-200"><RefreshCw className="h-4 w-4" />Tải lại trạng thái hiện tại</button>
           <div className="mt-3 flex items-start gap-3 rounded-xl bg-slate-900/70 p-3 text-[11px] leading-5 text-slate-500"><MousePointer2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" /><span>Bấm vào một đoạn đường có màu để xem traversal, tốc độ hiện tại, tốc độ tham chiếu và thời gian cập nhật.</span></div>
-        </> : <>
-          <div className="mt-4 rounded-2xl bg-gradient-to-br from-sky-300/15 to-violet-300/5 p-4 ring-1 ring-sky-300/20">
-            <div className="flex items-center gap-2 text-xs font-bold text-sky-200"><CircleDot className="h-4 w-4" />Kịch bản cố định: giờ cao điểm</div>
-            <p className="mt-2 text-[11px] leading-5 text-slate-400">Một lượt chạy đồng thời sinh GPS cho Hà Nội và TP.HCM. Hotspot cầu, nút giao được ưu tiên nhưng tuyến thường vẫn có xe, nên bản đồ có đủ xanh, vàng và đỏ.</p>
-            <div className="mt-3 grid grid-cols-3 gap-1.5 text-center text-[9px]">
-              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-white"><strong className="block text-sm">{(simulatorDriverCount * 2).toLocaleString("vi-VN")}</strong>Tổng tài xế</span>
-              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-emerald-200"><strong className="block text-sm">{simulatorDriverCount.toLocaleString("vi-VN")}</strong>Xe máy</span>
-              <span className="rounded-lg bg-slate-950/60 px-2 py-2 text-sky-200"><strong className="block text-sm">{simulatorDriverCount.toLocaleString("vi-VN")}</strong>Ô tô</span>
-            </div>
-          </div>
-
-          <label className="mt-4 grid gap-1.5 text-xs font-semibold text-slate-300">Bản đồ đang xem
-            <select value={city} onChange={(event) => handleCityChange(event.target.value as CityId)} className="rounded-xl border border-white/10 bg-slate-900 px-3 py-3 text-sm text-white outline-none focus:border-sky-300">
-              {(Object.keys(CITIES) as CityId[]).map((cityID) => <option key={cityID} value={cityID}>{CITIES[cityID].label}</option>)}
-            </select>
-            <span className="font-normal leading-4 text-slate-500">Đổi tự do khi đang chạy; Simulator vẫn tiếp tục đẩy GPS vào cả hai thành phố.</span>
-          </label>
-          <label className="mt-4 grid gap-1.5 text-xs font-semibold text-slate-300">Số tài xế mỗi thành phố
-            <select disabled={simulatorRun?.status === "running" || simulatorPending} value={simulatorDriverCount} onChange={(event) => setSimulatorDriverCount(Number(event.target.value))} className="rounded-xl border border-white/10 bg-slate-900 px-3 py-3 text-sm text-white outline-none focus:border-sky-300 disabled:opacity-50">
-              {SIMULATOR_DRIVER_COUNTS.map((count) => <option key={count} value={count}>{count.toLocaleString("vi-VN")}/thành phố · {(count * 2).toLocaleString("vi-VN")} tổng</option>)}
-            </select>
-            <span className="font-normal leading-4 text-slate-500">Mỗi thành phố chia {(simulatorDriverCount / 2).toLocaleString("vi-VN")} xe máy + {(simulatorDriverCount / 2).toLocaleString("vi-VN")} ô tô.</span>
-          </label>
-          <label className="mt-4 grid gap-1.5 text-xs font-semibold text-slate-300">Chu kỳ tính Congestion
-            <select disabled={simulatorRun?.status === "running" || simulatorPending} value={simulatorCongestionSeconds} onChange={(event) => setSimulatorCongestionSeconds(Number(event.target.value))} className="rounded-xl border border-white/10 bg-slate-900 px-3 py-3 text-sm text-white outline-none focus:border-sky-300 disabled:opacity-50">
-              {SIMULATOR_CONGESTION_INTERVALS.map((seconds) => <option key={seconds} value={seconds}>Mỗi {seconds === 60 ? "1 phút" : `${seconds} giây`}</option>)}
-            </select>
-            <span className="font-normal leading-4 text-slate-500">Đây là nhịp demo ép backend tính lại; cửa sổ và luật congestion production không thay đổi.</span>
-          </label>
-
-          <div className="mt-4 grid grid-cols-2 gap-2">
-            <button type="button" disabled={simulatorRun?.status === "running" || simulatorPending} onClick={() => void handleSimulatorStart()} className="flex items-center justify-center gap-2 rounded-xl bg-sky-300 px-3 py-3 text-sm font-bold text-sky-950 disabled:opacity-40"><Play className="h-4 w-4" />Chạy 5 phút</button>
-            <button type="button" disabled={simulatorRun?.status !== "running" || simulatorPending} onClick={() => void handleSimulatorStop()} className="flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-slate-900 px-3 py-3 text-sm font-bold text-slate-200 disabled:opacity-40"><Square className="h-4 w-4" />Dừng</button>
-          </div>
-
-          <div className="mt-4 rounded-xl bg-slate-900 p-3 text-[10px] leading-5 ring-1 ring-white/10">
-            <div className="flex items-center justify-between gap-3"><span className="text-slate-500">Trạng thái backend</span><strong className={simulatorRun?.status === "failed" ? "text-rose-300" : simulatorRun?.status === "running" ? "text-amber-300" : "text-emerald-300"}>{simulatorRun?.phase ?? "Chưa chạy"}</strong></div>
-            {simulatorRun ? <><div className="mt-1 truncate font-mono text-[9px] text-slate-500">{simulatorRun.id}</div><div className="mt-1 flex justify-between text-slate-300"><span>GPS dự kiến</span><strong>{simulatorRun.expected_points.toLocaleString("vi-VN")}</strong></div></> : null}
-          </div>
-          {simulatorMessage ? <p className="mt-3 rounded-xl bg-sky-300/10 p-3 text-[10px] leading-4 text-sky-100 ring-1 ring-sky-300/20" role="status">{simulatorMessage}</p> : null}
-          {error ? <p className="mt-3 rounded-xl bg-rose-400/10 p-3 text-[11px] leading-5 text-rose-200 ring-1 ring-rose-300/20" role="alert">{error}</p> : null}
-          <div className="mt-3 flex items-start gap-3 rounded-xl bg-slate-900/70 p-3 text-[11px] leading-5 text-slate-500"><MousePointer2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" /><span>Dùng nút Xe máy/Ô tô phía trên để xem riêng màu congestion của từng nhóm 50% tài xế.</span></div>
         </>}
       </section> : null}
 

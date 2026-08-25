@@ -50,6 +50,16 @@ func TestTripGateReleasesPendingStopWhenDriverMovesAgain(t *testing.T) {
 	}
 }
 
+func TestTripGateKeepsSlowCrawlingVehicleInTheActiveTrace(t *testing.T) {
+	store, startedAt := activeGateStore(t)
+	store.Handle(gateEvent("driver-1", "IN TRIP", startedAt.Add(15*time.Second), 0.6, 21, 105.00002), gateRecord("driver-1", 3))
+	store.Handle(gateEvent("driver-1", "IN TRIP", startedAt.Add(20*time.Second), 0.6, 21, 105.00008), gateRecord("driver-1", 4))
+	crawling := store.Handle(gateEvent("driver-1", "IN TRIP", startedAt.Add(25*time.Second), 0.6, 21, 105.00014), gateRecord("driver-1", 5))
+	if len(crawling.Events) != 3 || crawling.TouchTrace {
+		t.Fatalf("crawling action=%+v, want three low-speed points released by positional movement", crawling)
+	}
+}
+
 func TestTripGateActivatesStationaryTripAfterThirtySeconds(t *testing.T) {
 	store := NewTripGateStore()
 	startedAt := time.Unix(2_000, 0).UTC()

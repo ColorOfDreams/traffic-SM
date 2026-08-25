@@ -1,0 +1,8 @@
+driver_id,t_timestamp,lat,lng,bearing,bearing_acc,horizontal_acc,speed,speed_acc,time_delta,vertical_acc,status,vehicle_type,time,timestamp,altitude,side,delta_time,distance
+filter-trip-end-01,00:00.0,21.0086670,105.8257310,114,5,5,0.4,0.5,0,3,IN TRIP,bike,8/25/2026 16:00,1787648400,10,,0,0
+filter-trip-end-01,00:05.0,21.0086643,105.8257370,114,5,5,0.4,0.5,5,3,IN TRIP,bike,8/25/2026 16:00,1787648405,10,,5,0.7
+filter-trip-end-01,00:10.0,21.0086616,105.8257430,114,5,5,0.5,0.5,5,3,IN TRIP,bike,8/25/2026 16:00,1787648410,10,,5,0.7
+filter-trip-end-01,00:15.0,21.0086589,105.8257490,114,5,5,0.4,0.5,5,3,IN TRIP,bike,8/25/2026 16:00,1787648415,10,,5,0.7
+filter-trip-end-01,00:20.0,21.0086562,105.8257550,114,5,5,0.5,0.5,5,3,IN TRIP,bike,8/25/2026 16:00,1787648420,10,,5,0.7
+filter-trip-end-01,00:25.0,21.0086535,105.8257610,114,5,5,0.4,0.5,5,3,IN TRIP,bike,8/25/2026 16:00,1787648425,10,,5,0.7
+filter-trip-end-01,00:30.0,21.0086535,105.8257610,114,5,5,0.0,0.5,5,3,ONLINE,bike,8/25/2026 16:00,1787648430,10,,5,0

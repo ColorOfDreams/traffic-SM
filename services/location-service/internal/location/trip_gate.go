@@ -268,6 +268,17 @@ func (store *TripGateStore) Handle(event CanonicalEvent, record *kgo.Record) Tri
 			if runtime.stopReleased {
 				return TripGateAction{Events: []CanonicalEvent{event}}
 			}
+			if len(runtime.pendingStop) > 0 && haversineDistanceMeters(
+				runtime.pendingStop[0].Latitude,
+				runtime.pendingStop[0].Longitude,
+				event.Latitude,
+				event.Longitude,
+			) >= tripGateMovementDistance {
+				events := append([]CanonicalEvent(nil), runtime.pendingStop...)
+				events = append(events, event)
+				runtime.pendingStop = nil
+				return TripGateAction{Events: events}
+			}
 			runtime.pendingStop = append(runtime.pendingStop, event)
 			if event.RecordedAt.Sub(runtime.pendingStop[0].RecordedAt) < tripGateStopMaxWait {
 				return TripGateAction{TouchTrace: true}

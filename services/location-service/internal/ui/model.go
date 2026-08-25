@@ -49,6 +49,22 @@ type TrafficQueryResponse struct {
 	Items []TrafficItem `json:"items"`
 }
 
+type PublicTrafficQueryResponse struct {
+	Items []PublicTrafficItem `json:"items"`
+}
+
+type PublicTrafficItem struct {
+	TraversalKey  int64  `json:"traversal_key"`
+	VehicleType   string `json:"vehicle_type"`
+	TrafficStatus string `json:"traffic_status"`
+	UpdatedAt     *int64 `json:"updated_at,omitempty"`
+}
+
+type ManagerTrafficSnapshotResponse struct {
+	Items []TrafficItem `json:"items"`
+	Focus *Coordinate   `json:"focus,omitempty"`
+}
+
 type TrafficItem struct {
 	TraversalKey          int64    `json:"traversal_key"`
 	VehicleType           string   `json:"vehicle_type"`

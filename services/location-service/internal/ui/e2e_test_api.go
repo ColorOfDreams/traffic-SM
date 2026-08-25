@@ -16,10 +16,10 @@ import (
 
 const (
 	defaultE2EDriverCount           = 5
-	maxE2EDriverCount               = 20
+	maxE2EDriverCount               = 60
 	maxE2ESamples                   = 12
 	maxE2EDebugDecisions            = 200
-	e2eCongestionMinimumDriverCount = 5
+	e2eCongestionMinimumDriverCount = 15
 	e2eRunLifetime                  = 30 * time.Minute
 )
 
@@ -380,11 +380,11 @@ func (handler *E2ETestHandler) snapshot(runID string) E2ERunResponse {
 			Description: "Chỉ tăng bộ đếm sau khi ProduceSync ghi MatchedObservation thành công.",
 			Details:     map[string]any{"samples": copyRun.matchedSamples, "traversals": keyDetails}},
 		{Key: "congestion", Title: "5. Cửa sổ tính tắc nghẽn", Status: congestionStatus,
-			Description: fmt.Sprintf("Consumer dùng event-time window %s, final sau grace 90s, nhịp %s và cần tối thiểu 5 driver để kết luận.", handler.congestionWindow, handler.updateInterval),
+			Description: fmt.Sprintf("Consumer dùng event-time window %s; màn demo có thể tính cửa sổ hiện tại ngay sau khi Kafka matched hoàn tất. Nhịp production vẫn là %s.", handler.congestionWindow, handler.updateInterval),
 			Details: map[string]any{
-				"minimum_driver_count": 5, "window_seconds": int(handler.congestionWindow.Seconds()),
+				"minimum_driver_count": e2eCongestionMinimumDriverCount, "window_seconds": int(handler.congestionWindow.Seconds()),
 				"update_interval_seconds": int(handler.updateInterval.Seconds()),
-				"aggregation_method":      "5m_event_time_weighted_ratio_average",
+				"aggregation_method":      "5m_driver_block_transition_asymmetric_smoothing",
 				"vehicle_types":           copyRun.vehicleTypes,
 			}},
 		{Key: "tile38", Title: "6. Tile38 traffic fields", Status: congestionStatus,
@@ -393,7 +393,7 @@ func (handler *E2ETestHandler) snapshot(runID string) E2ERunResponse {
 	return E2ERunResponse{
 		RunID: copyRun.id, Status: status, StartedAt: copyRun.startedAt, DriverIDs: copyRun.driverIDs,
 		Stages: stages, Tile38: tileFields,
-		DebugTrace: &E2EDebugTrace{InputDecisions: copyRun.inputDecisions}, NextPollMS: 2000,
+		DebugTrace: &E2EDebugTrace{InputDecisions: copyRun.inputDecisions}, NextPollMS: 250,
 	}
 }
 
@@ -443,12 +443,8 @@ func (handler *E2ETestHandler) readTile38(run e2eRun, traversalKey *int64) (map[
 	}
 	for _, vehicleType := range run.vehicleTypes {
 		vehicleUpdatedAt := numberAsInt64(fields[vehicleType+"_updated_at"])
-		vehicleDriverCount := numberAsInt64(fields[vehicleType+"_driver_count"])
-		requiredDriverCount := run.driverCount
-		if run.preserveSourceDrivers && requiredDriverCount > e2eCongestionMinimumDriverCount {
-			requiredDriverCount = e2eCongestionMinimumDriverCount
-		}
-		if vehicleUpdatedAt >= run.startedAt.UnixMilli() && vehicleDriverCount >= int64(requiredDriverCount) {
+		dataSufficient := numberAsInt64(fields[vehicleType+"_data_sufficient"])
+		if vehicleUpdatedAt >= run.startedAt.UnixMilli() && dataSufficient == 1 {
 			return fields, true
 		}
 	}
@@ -488,10 +484,14 @@ func countSourceDrivers(events []location.CanonicalEvent) int {
 }
 
 func expectedE2EMatchedRows(events []location.CanonicalEvent) int {
+	gate := location.NewTripGateStore()
 	count := 0
 	for _, event := range events {
-		if event.MatchingCandidate {
-			count++
+		action := gate.Handle(event, nil)
+		for _, emitted := range action.Events {
+			if emitted.MatchingCandidate {
+				count++
+			}
 		}
 	}
 	return count
@@ -512,7 +512,7 @@ func buildE2EEvents(run *e2eRun, sourceEvents []location.CanonicalEvent, preserv
 				}
 			}
 		}
-		return events
+		return appendE2ETripClosures(run, events)
 	}
 
 	driverIDs := make(map[string]string, run.driverCount)
@@ -520,7 +520,7 @@ func buildE2EEvents(run *e2eRun, sourceEvents []location.CanonicalEvent, preserv
 	for _, sourceEvent := range sourceEvents {
 		driverID, ok := driverIDs[sourceEvent.DriverID]
 		if !ok {
-			driverID = sourceEvent.DriverID
+			driverID = run.id + "-" + sourceEvent.DriverID
 			driverIDs[sourceEvent.DriverID] = driverID
 			run.driverIDs = append(run.driverIDs, driverID)
 		}
@@ -530,6 +530,27 @@ func buildE2EEvents(run *e2eRun, sourceEvents []location.CanonicalEvent, preserv
 		if len(run.rawSamples) < maxE2ESamples {
 			run.rawSamples = append(run.rawSamples, event)
 		}
+	}
+	return appendE2ETripClosures(run, events)
+}
+
+func appendE2ETripClosures(run *e2eRun, events []location.CanonicalEvent) []location.CanonicalEvent {
+	lastByDriver := make(map[string]location.CanonicalEvent, len(run.driverIDs))
+	for _, event := range events {
+		lastByDriver[event.DriverID] = event
+	}
+	for _, driverID := range run.driverIDs {
+		last, ok := lastByDriver[driverID]
+		if !ok || !strings.EqualFold(strings.TrimSpace(last.Status), "IN TRIP") {
+			continue
+		}
+		closure := last
+		closure.RecordedAt = last.RecordedAt.Add(time.Millisecond)
+		closure.Status = "ONLINE"
+		closure.MatchingCandidate = false
+		closure.LifecycleControl = true
+		closure.SpeedObservationCandidate = false
+		events = append(events, closure)
 	}
 	return events
 }

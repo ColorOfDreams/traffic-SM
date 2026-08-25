@@ -79,6 +79,10 @@ func loadConfig() (appConfig, error) {
 	if err != nil {
 		return appConfig{}, fmt.Errorf("ENABLE_DEMO_CONTROLS must be true or false")
 	}
+	kafkaStartAtLatest, err := strconv.ParseBool(environmentValue("KAFKA_START_AT_LATEST", "false"))
+	if err != nil {
+		return appConfig{}, fmt.Errorf("KAFKA_START_AT_LATEST must be true or false")
+	}
 	traceLookaheadCount, err := nonNegativeIntegerEnvironment("TRACE_LOOKAHEAD_COUNT", "2")
 	if err != nil {
 		return appConfig{}, err
@@ -132,6 +136,7 @@ func loadConfig() (appConfig, error) {
 			MatchedTopic:        environmentValue("KAFKA_MATCHED_TOPIC", "gps.matched"),
 			GateStateTopic:      environmentValue("KAFKA_TRIP_GATE_TOPIC", "driver.trip-gate.v1"),
 			ConsumerGroup:       environmentValue("KAFKA_MATCHER_GROUP", "location-map-matching-v2"),
+			StartAtLatest:       kafkaStartAtLatest,
 			InactivityTimeout:   inactivityTimeout,
 			TraceFlushInterval:  traceFlushInterval,
 			TraceLookaheadCount: traceLookaheadCount,
@@ -147,6 +152,7 @@ func loadConfig() (appConfig, error) {
 			Brokers:        brokers,
 			MatchedTopic:   environmentValue("KAFKA_MATCHED_TOPIC", "gps.matched"),
 			ConsumerGroup:  environmentValue("KAFKA_CONGESTION_GROUP", "location-congestion-v1"),
+			StartAtLatest:  kafkaStartAtLatest,
 			Collections:    strings.Split(environmentValue("GPS_EDGE_COLLECTIONS", ""), ","),
 			Window:         congestionWindow,
 			UpdateInterval: congestionUpdateInterval,

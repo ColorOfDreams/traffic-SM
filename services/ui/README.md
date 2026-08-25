@@ -10,10 +10,9 @@ React + Vite + MapLibre UI. Geometry được đọc từ PMTiles trong browser;
 | `/manager` | Graph, traffic chi tiết và map matching thủ công |
 | `/dashboard` | Chuyển sang Grafana Traffic Pipeline tại `localhost:3000` |
 | `/test` | Quan sát từng stage E2E từ CSV tới Tile38 |
-| `/traffic-test` | Chạy fixture và quan sát overlay |
-| `/performance` | Điều khiển simulator full pipeline và đo UI |
+| `/simulator` | Chạy kịch bản GPS 5 phút qua pipeline thật |
 
-`/performance` không còn là synthetic-only. Nó gọi simulator-service qua Vite proxy `/simulator-api`, trong khi map vẫn lấy traffic thật từ location-service qua `/api`.
+`/simulator` chỉ hiển thị cấu hình cần cho demo: thành phố và số tài xế. Kịch bản giờ cao điểm chạy cố định 5 phút với tỷ lệ 50% xe máy, 50% ô tô; congestion sử dụng cửa sổ hệ thống 5 phút và UI không gọi demo flush.
 
 ## Traffic overlay
 
@@ -72,6 +71,6 @@ npm run build
 
 Bundle hiện có cảnh báo chunk JavaScript trên 500 kB; build vẫn thành công nhưng code splitting là việc tối ưu còn lại.
 
-## Performance UI
+## Simulator UI
 
-Các control browser gồm traffic refresh và auto-pan. Chúng được giữ riêng khỏi `SimulatorRunInput`; payload `/runs` chỉ có bảy field mà simulator-service chấp nhận. UI poll trạng thái run khoảng 2 giây, đo FPS, heap khi browser hỗ trợ và latency Traffic API.
+UI gọi simulator-service qua Vite proxy `/simulator-api`, poll trạng thái run khoảng 2 giây và đọc màu bản đồ từ location-service qua `/api`. Các tham số tải kỹ thuật được giữ cố định trong UI, không hiển thị thành control demo.

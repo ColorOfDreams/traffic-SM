@@ -1,5 +1,6 @@
 import type { E2EInputDecision } from "@/data/e2e-test"
 import bridgeScenarioFixture from "../../../../data/gps-fake/demo_10_drivers_bridge.csv?raw"
+import congestionPrimaryFixture from "@/data/fixtures/congestion-corridor-60-driver-1620-gps.csv?raw"
 
 export type InputFilterPreview = {
   stats: {
@@ -15,6 +16,7 @@ export type InputFilterPreview = {
 }
 
 export const bridgeScenarioCSV = bridgeScenarioFixture
+export const congestionPrimaryCSV = congestionPrimaryFixture
 
 export async function previewInputFilter(csv: string, signal?: AbortSignal): Promise<InputFilterPreview> {
   const response = await fetch("/api/ui/input-filter/preview", {

@@ -86,8 +86,7 @@ Không chạy performance chỉ với base Compose nếu không muốn ghi traff
 | `/` | Bản đồ traffic dành cho người dùng |
 | `/manager` | Quan sát graph, traffic và thử map matching |
 | `/test` | Theo dõi từng stage E2E từ CSV đến Tile38 |
-| `/traffic-test` | Chạy fixture rồi quan sát traffic overlay |
-| `/performance` | Điều khiển simulator full pipeline và đo hiệu năng UI |
+| `/simulator` | Chạy kịch bản GPS 5 phút qua pipeline thật |
 
 ## Trạng thái hiện tại
 

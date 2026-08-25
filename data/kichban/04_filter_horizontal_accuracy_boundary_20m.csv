@@ -1,0 +1,9 @@
+driver_id,t_timestamp,lat,lng,bearing,bearing_acc,horizontal_acc,speed,speed_acc,time_delta,vertical_acc,status,vehicle_type,time,timestamp,altitude,side,delta_time,distance
+filter-hacc-boundary-04,00:00.0,21.0079022,105.8431500,84,5,5,4.8,0.5,0,3,IN TRIP,bike,8/25/2026 19:00,1787659200,10,,0,0
+filter-hacc-boundary-04,00:05.0,21.0080016,105.8432500,84,5,15,4.9,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659205,10,,5,15.1
+filter-hacc-boundary-04,00:10.0,21.0080561,105.8433500,84,5,19.9,5.0,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659210,10,,5,12.0
+filter-hacc-boundary-04,00:15.0,21.0080674,105.8434500,84,5,20,4.9,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659215,10,,5,10.5
+filter-hacc-boundary-04,00:20.0,21.0080780,105.8435500,84,5,20,4.8,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659220,10,,5,10.5
+filter-hacc-boundary-04,00:25.0,21.0080893,105.8436500,84,5,20.1,4.9,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659225,10,,5,10.5
+filter-hacc-boundary-04,00:30.0,21.0081437,105.8437500,84,5,25,5.0,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659230,10,,5,12.0
+filter-hacc-boundary-04,00:35.0,21.0082889,105.8438500,84,5,40,4.9,0.5,5,3,IN TRIP,bike,8/25/2026 19:00,1787659235,10,,5,19.2
