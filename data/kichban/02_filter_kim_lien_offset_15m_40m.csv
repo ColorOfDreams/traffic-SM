@@ -1,0 +1,8 @@
+driver_id,t_timestamp,lat,lng,bearing,bearing_acc,horizontal_acc,speed,speed_acc,time_delta,vertical_acc,status,vehicle_type,time,timestamp,altitude,side,delta_time,distance
+filter-kim-lien-02,00:00.0,21.0079400,105.8425514,84,5,15,5.0,0.5,0,3,IN TRIP,bike,8/25/2026 17:00,1787652000,10,,0,0
+filter-kim-lien-02,00:05.0,21.0079593,105.8427842,84,5,15,5.0,0.5,5,3,IN TRIP,bike,8/25/2026 17:00,1787652005,10,,5,24.3
+filter-kim-lien-02,00:10.0,21.0079796,105.8430172,84,5,15,5.1,0.5,5,3,IN TRIP,bike,8/25/2026 17:00,1787652010,10,,5,24.3
+filter-kim-lien-02,00:15.0,21.0080019,105.8432504,84,5,15,5.0,0.5,5,3,IN TRIP,bike,8/25/2026 17:00,1787652015,10,,5,24.3
+filter-kim-lien-02,00:20.0,21.0082506,105.8434832,84,5,40,5.0,0.5,5,3,IN TRIP,bike,8/25/2026 17:00,1787652020,10,,5,36.8
+filter-kim-lien-02,00:25.0,21.0080505,105.8437164,84,5,15,5.1,0.5,5,3,IN TRIP,bike,8/25/2026 17:00,1787652025,10,,5,32.9
+filter-kim-lien-02,00:30.0,21.0080749,105.8439500,84,5,15,5.0,0.5,5,3,IN TRIP,bike,8/25/2026 17:00,1787652030,10,,5,24.4

@@ -13,3 +13,11 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+.codex-browser/
+
+# Generated build caches and temporary screenshots
+.gocache/
+.gocache-simulator/
+services/*/.cache/
+.tmp-*.png

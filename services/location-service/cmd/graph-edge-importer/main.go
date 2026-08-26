@@ -308,7 +308,7 @@ func importFeature(client *tile38.Client, collection string, item feature) error
 		}
 		arguments = append(arguments, "FIELD", mapping[1], propertyText(value))
 	}
-	arguments = append(arguments, "FIELD", "traffic_status", "unknown", "OBJECT", encodedGeometry)
+	arguments = append(arguments, "FIELD", "traffic_status", "FREE", "OBJECT", encodedGeometry)
 
 	_, err = client.Do(arguments...)
 	return err

@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,6 +23,7 @@ type Client struct {
 	connection net.Conn
 	reader     *bufio.Reader
 	writer     *bufio.Writer
+	mutex      sync.Mutex
 }
 
 // Dial mở một kết nối TCP tới Tile38.
@@ -45,6 +47,9 @@ func (client *Client) Close() error {
 
 // Do gửi một lệnh RESP tới Tile38 và đọc response tương ứng.
 func (client *Client) Do(arguments ...string) (string, error) {
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
+
 	if len(arguments) == 0 {
 		return "", errors.New("Tile38 command has no arguments")
 	}
@@ -78,6 +83,45 @@ func (client *Client) Do(arguments ...string) (string, error) {
 	}
 
 	return response, nil
+}
+
+// DoBatch gửi nhiều lệnh trên cùng một lần flush và đọc response theo đúng thứ tự.
+func (client *Client) DoBatch(commands [][]string) ([]string, error) {
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
+
+	if len(commands) == 0 {
+		return []string{}, nil
+	}
+	if err := client.connection.SetDeadline(time.Now().Add(commandTimeout)); err != nil {
+		return nil, fmt.Errorf("set Tile38 batch deadline: %w", err)
+	}
+	for index, command := range commands {
+		if len(command) == 0 {
+			return nil, fmt.Errorf("Tile38 batch command %d has no arguments", index)
+		}
+		if _, err := fmt.Fprintf(client.writer, "*%d\r\n", len(command)); err != nil {
+			return nil, fmt.Errorf("write Tile38 batch command %d header: %w", index, err)
+		}
+		for _, argument := range command {
+			if _, err := fmt.Fprintf(client.writer, "$%d\r\n%s\r\n", len(argument), argument); err != nil {
+				return nil, fmt.Errorf("write Tile38 batch command %d argument: %w", index, err)
+			}
+		}
+	}
+	if err := client.writer.Flush(); err != nil {
+		return nil, fmt.Errorf("flush Tile38 batch: %w", err)
+	}
+
+	responses := make([]string, len(commands))
+	for index := range commands {
+		response, err := readResponse(client.reader)
+		if err != nil {
+			return nil, fmt.Errorf("read Tile38 batch response %d: %w", index, err)
+		}
+		responses[index] = response
+	}
+	return responses, nil
 }
 
 // readResponse đọc các response RESP mà importer cần: simple string, integer,

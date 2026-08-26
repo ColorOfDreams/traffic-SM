@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="800" viewBox="0 0 1600 800" role="img" aria-labelledby="title desc">
+  <title id="title">Realtime GPS Congestion Map</title>
+  <desc id="desc">High-level architecture with client, backend, database, and OpenStreetMap data source layers.</desc>
+  <defs>
+    <style>
+      text { font-family: Aptos, Inter, Arial, sans-serif; letter-spacing: 0; }
+      .title { font-size: 32px; font-weight: 700; fill: #172033; }
+      .layer { font-size: 18px; font-weight: 700; fill: #172033; }
+      .node { font-size: 20px; font-weight: 700; }
+      .sub { font-size: 15px; font-weight: 400; fill: #475569; }
+      .edge-label { font-size: 14px; font-weight: 600; fill: #334155; }
+      .frame { stroke: #91a4bd; stroke-width: 2; }
+      .arrow-blue { fill: none; stroke: #4386f5; stroke-width: 2.5; marker-end: url(#arrow-blue); }
+      .arrow-teal { fill: none; stroke: #14b8a6; stroke-width: 2.5; marker-end: url(#arrow-teal); }
+      .arrow-dash { fill: none; stroke: #7667f5; stroke-width: 2.5; stroke-dasharray: 8 7; marker-end: url(#arrow-purple); }
+      .label-bg { fill: #ffffff; fill-opacity: .94; }
+    </style>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#4386f5"/>
+    </marker>
+    <marker id="arrow-teal" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#14b8a6"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#7667f5"/>
+    </marker>
+  </defs>
+
+  <rect width="1600" height="800" fill="#ffffff"/>
+  <text x="800" y="47" text-anchor="middle" class="title">Realtime GPS Congestion Map</text>
+
+  <!-- Client layer -->
+  <rect x="22" y="86" width="330" height="680" rx="20" fill="#e1f2fc" class="frame"/>
+  <path d="M22 132 H352" stroke="#91a4bd" stroke-width="2"/>
+  <text x="42" y="116" class="layer">CLIENT LAYER</text>
+
+  <rect x="48" y="214" width="278" height="108" rx="16" fill="#f5f9ff" stroke="#5ba1ff" stroke-width="2"/>
+  <text x="187" y="258" text-anchor="middle" class="node" fill="#244a9b">Driver App / GPS Simulator</text>
+  <text x="187" y="286" text-anchor="middle" class="sub">Dữ liệu GPS</text>
+
+  <rect x="58" y="566" width="268" height="108" rx="16" fill="#f5f9ff" stroke="#5ba1ff" stroke-width="2"/>
+  <text x="192" y="610" text-anchor="middle" class="node" fill="#244a9b">Congestion Map</text>
+  <text x="192" y="638" text-anchor="middle" class="sub">Hiển thị mức độ tắc nghẽn</text>
+
+  <!-- Backend layer -->
+  <rect x="420" y="120" width="760" height="646" rx="18" fill="#e9edff" stroke="#7575ff" stroke-width="2.5"/>
+  <path d="M420 164 H1180" stroke="#7575ff" stroke-width="2"/>
+  <text x="442" y="149" class="layer" fill="#2e2b66">BACKEND SERVICES</text>
+
+  <rect x="638" y="190" width="326" height="142" rx="20" fill="#ecfcfc" stroke="#04b6ce" stroke-width="2.5"/>
+  <text x="801" y="247" text-anchor="middle" class="node" fill="#155e75">Location Module</text>
+  <text x="801" y="279" text-anchor="middle" class="sub">Nhận GPS · validate · congestion</text>
+
+  <rect x="604" y="408" width="394" height="136" rx="20" fill="#f4f5ff" stroke="#6668ff" stroke-width="2.5"/>
+  <text x="801" y="466" text-anchor="middle" class="node" fill="#37348b">Kafka</text>
+  <text x="801" y="497" text-anchor="middle" class="sub">3 topics</text>
+
+  <rect x="604" y="612" width="394" height="134" rx="20" fill="#f4f5ff" stroke="#6668ff" stroke-width="2.5"/>
+  <text x="801" y="668" text-anchor="middle" class="node" fill="#37348b">GraphHopper Service</text>
+  <text x="801" y="699" text-anchor="middle" class="sub">Road graph · map matching</text>
+
+  <!-- Database layer -->
+  <rect x="1235" y="86" width="340" height="326" rx="20" fill="#cdf7ef" class="frame"/>
+  <rect x="1235" y="86" width="340" height="46" rx="20" fill="#f8fafc"/>
+  <path d="M1235 132 H1575" stroke="#91a4bd" stroke-width="2"/>
+  <text x="1256" y="116" class="layer">DATABASE LAYER</text>
+
+  <path d="M1300 212 C1300 189 1520 189 1520 212 V318 C1520 341 1300 341 1300 318 Z" fill="#f3fffc" stroke="#13bda7" stroke-width="2.5"/>
+  <ellipse cx="1410" cy="212" rx="110" ry="20" fill="#f3fffc" stroke="#13bda7" stroke-width="2.5"/>
+  <text x="1410" y="266" text-anchor="middle" class="node" fill="#176b68">Tile38</text>
+  <text x="1410" y="296" text-anchor="middle" class="sub">Realtime geospatial database</text>
+
+  <!-- Data source layer -->
+  <rect x="1235" y="456" width="340" height="310" rx="20" fill="#f0edff" class="frame"/>
+  <rect x="1235" y="456" width="340" height="46" rx="20" fill="#f8fafc"/>
+  <path d="M1235 502 H1575" stroke="#91a4bd" stroke-width="2"/>
+  <text x="1256" y="486" class="layer">DATA SOURCE</text>
+
+  <rect x="1300" y="574" width="220" height="108" rx="17" fill="#fbf9ff" stroke="#8b6cff" stroke-width="2.5"/>
+  <text x="1410" y="618" text-anchor="middle" class="node" fill="#5b35ad">OpenStreetMap</text>
+  <text x="1410" y="647" text-anchor="middle" class="sub">Dữ liệu mạng lưới đường</text>
+
+  <!-- Connections -->
+  <path d="M326 268 H638" class="arrow-blue"/>
+  <rect x="435" y="245" width="98" height="26" rx="4" class="label-bg"/>
+  <text x="484" y="263" text-anchor="middle" class="edge-label">GPS request</text>
+
+  <path d="M638 276 H566 V620 H326" class="arrow-blue"/>
+  <rect x="560" y="384" width="76" height="26" rx="4" class="label-bg"/>
+  <text x="598" y="402" text-anchor="middle" class="edge-label">Map data</text>
+
+  <path d="M744 332 V408" class="arrow-blue"/>
+  <rect x="665" y="352" width="164" height="26" rx="4" class="label-bg"/>
+  <text x="747" y="370" text-anchor="middle" class="edge-label">gps.raw.v2 + trip-gate</text>
+
+  <path d="M858 408 V332" class="arrow-teal"/>
+  <rect x="836" y="352" width="122" height="26" rx="4" class="label-bg"/>
+  <text x="897" y="370" text-anchor="middle" class="edge-label">gps.matched.v2</text>
+
+  <path d="M744 544 V612" class="arrow-blue"/>
+  <rect x="681" y="560" width="126" height="26" rx="4" class="label-bg"/>
+  <text x="744" y="578" text-anchor="middle" class="edge-label">gps.raw.v2</text>
+
+  <path d="M858 612 V544" class="arrow-teal"/>
+  <rect x="836" y="560" width="128" height="26" rx="4" class="label-bg"/>
+  <text x="900" y="578" text-anchor="middle" class="edge-label">gps.matched.v2</text>
+
+  <path d="M964 260 H1124 V250 H1300" class="arrow-teal"/>
+  <rect x="1021" y="224" width="142" height="26" rx="4" class="label-bg"/>
+  <text x="1092" y="242" text-anchor="middle" class="edge-label">update collection</text>
+
+  <path d="M1300 628 H1140 V679 H998" class="arrow-dash"/>
+  <rect x="1109" y="634" width="154" height="26" rx="4" class="label-bg"/>
+  <text x="1186" y="652" text-anchor="middle" class="edge-label">import road network</text>
+</svg>

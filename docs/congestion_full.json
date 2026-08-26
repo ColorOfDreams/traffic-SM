@@ -1,0 +1,164 @@
+{
+  "version": "31.1.5",
+  "document": {
+    "title": "Vinsmart Future Traffic System - Sequence diagrams theo runtime hiện tại",
+    "updated_at": "2026-08-07",
+    "scope": "Chỉ mô tả GPS client, Location Service, Kafka, GraphHopper, Tile38 và Customer UI dự kiến. Match/congestion workers là xử lý nội bộ của Location Service, không phải service độc lập.",
+    "source_of_truth": [
+      "traffic-system/docker-compose.yml",
+      "traffic-system/services/location-service/main.go",
+      "traffic-system/services/location-service/config.go",
+      "traffic-system/services/location-service/internal/location/*.go"
+    ]
+  },
+  "pages": [
+    {
+      "id": "sequence-e2e-current",
+      "name": "1. Sequence end-to-end hiện tại",
+      "description": "Luồng runtime từ HTTP ingestion đến Tile38. Customer UI là frame dự kiến, chưa có query endpoint trong code hiện tại.",
+      "cells": [
+        { "id": "e2e-layer", "type": "layer" },
+        { "id": "e2e-title", "type": "node", "parent": "e2e-layer", "label": "SEQUENCE END-TO-END HIỆN TẠI" },
+        { "id": "e2e-gps", "type": "node", "role": "actor", "parent": "e2e-layer", "label": "GPS Client / Benchmark" },
+        { "id": "e2e-location", "type": "node", "role": "runtime-component", "parent": "e2e-layer", "label": "Location Service" },
+        { "id": "e2e-kafka", "type": "node", "role": "runtime-component", "parent": "e2e-layer", "label": "Kafka" },
+        { "id": "e2e-gh", "type": "node", "role": "runtime-component", "parent": "e2e-layer", "label": "GraphHopper (2 replica)" },
+        { "id": "e2e-tile", "type": "node", "role": "runtime-component", "parent": "e2e-layer", "label": "Tile38" },
+        { "id": "e2e-ui", "type": "node", "role": "planned-actor", "parent": "e2e-layer", "label": "Customer UI (dự kiến)" },
+
+        { "id": "e2e-1", "type": "edge", "sequence": 1, "parent": "e2e-layer", "source": "e2e-gps", "target": "e2e-location", "label": "POST /locations\nCSV đúng 19 cột" },
+        { "id": "e2e-2", "type": "edge", "sequence": 2, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-kafka", "label": "Produce gps.raw.v2\nkey=driver_id, value=CanonicalEvent JSON" },
+        { "id": "e2e-3", "type": "edge", "sequence": 3, "parent": "e2e-layer", "source": "e2e-kafka", "target": "e2e-location", "label": "Kafka delivery acknowledgement" },
+        { "id": "e2e-4", "type": "edge", "sequence": 4, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-gps", "label": "HTTP 202\nChỉ xác nhận event hợp lệ đã vào Kafka" },
+        { "id": "e2e-5", "type": "edge", "sequence": 5, "parent": "e2e-layer", "source": "e2e-kafka", "target": "e2e-location", "label": "Consume gps.raw.v2\nconsumer group location-map-matching-raw-v2" },
+        { "id": "e2e-note-trace", "type": "node", "role": "internal-processing", "parent": "e2e-layer", "label": "Bên trong Location Service\nBuffer theo driver_id trong RAM\n8 point/trace, overlap 1\nGap >20s reset; inactive 2m cleanup" },
+        { "id": "e2e-6", "type": "edge", "sequence": 6, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-gh", "label": "POST /match\nGPX + profile=traffic + traversal_keys=true" },
+        { "id": "e2e-7", "type": "edge", "sequence": 7, "parent": "e2e-layer", "source": "e2e-gh", "target": "e2e-location", "label": "matched_points[]\npoint_index, matched, traversal_key, eligible_for_traffic, max_speed_kmh" },
+        { "id": "e2e-8", "type": "edge", "sequence": 8, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-kafka", "label": "Produce gps.matched.v2\nMatchedObservation JSON" },
+        { "id": "e2e-9", "type": "edge", "sequence": 9, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-kafka", "label": "Commit raw records\nChỉ sau xử lý và publish matched thành công" },
+        { "id": "e2e-10", "type": "edge", "sequence": 10, "parent": "e2e-layer", "source": "e2e-kafka", "target": "e2e-location", "label": "Consume gps.matched.v2\nconsumer group location-congestion-matched-v2" },
+        { "id": "e2e-note-congestion", "type": "node", "role": "internal-processing", "parent": "e2e-layer", "label": "Bên trong Location Service\nLọc observation đủ điều kiện\nBucket theo graph_version + traversal_key\nWindow xử lý 3 phút\nMedian speed / max speed" },
+        { "id": "e2e-11", "type": "edge", "sequence": 11, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-tile", "label": "FSET directed edge\ntraffic_status, speed, ratio, score, counts, updated_at" },
+        { "id": "e2e-12", "type": "edge", "sequence": 12, "parent": "e2e-layer", "source": "e2e-location", "target": "e2e-kafka", "label": "Commit matched records\nChỉ sau toàn bộ Tile38 flush thành công" },
+        { "id": "e2e-planned", "type": "edge", "sequence": 13, "status": "planned", "parent": "e2e-layer", "source": "e2e-ui", "target": "e2e-location", "label": "Dự kiến: GET traffic theo bbox\nEndpoint chưa triển khai" }
+      ]
+    },
+
+    {
+      "id": "sequence-ingestion-raw",
+      "name": "2. Ingestion và gps.raw.v2",
+      "description": "Làm rõ gps.raw.v2 là staging log chứa CanonicalEvent đã chuẩn hóa, không phải CSV nguyên bản và không phải kết quả map matching.",
+      "cells": [
+        { "id": "raw-layer", "type": "layer" },
+        { "id": "raw-title", "type": "node", "parent": "raw-layer", "label": "SEQUENCE: HTTP CSV → CANONICALEVENT → GPS.RAW.V2" },
+        { "id": "raw-gps", "type": "node", "role": "actor", "parent": "raw-layer", "label": "GPS Client / Benchmark" },
+        { "id": "raw-location", "type": "node", "role": "runtime-component", "parent": "raw-layer", "label": "Location Service" },
+        { "id": "raw-kafka", "type": "node", "role": "runtime-component", "parent": "raw-layer", "label": "Kafka" },
+
+        { "id": "raw-1", "type": "edge", "sequence": 1, "parent": "raw-layer", "source": "raw-gps", "target": "raw-location", "label": "POST /locations\nContent-Type: CSV; body tối đa 10 MiB" },
+        { "id": "raw-note-parse", "type": "node", "role": "internal-processing", "parent": "raw-layer", "label": "Location Service đọc tuần tự\nHeader phải đúng 19 cột\nParse và validate từng row\nDòng dữ liệu lỗi: rejected\nLỗi cấu trúc CSV: dừng request" },
+        { "id": "raw-note-schema", "type": "node", "role": "schema", "parent": "raw-layer", "label": "CanonicalEvent\ndriver_id, lat, lng, bearing, accuracy, speed, status, vehicle_type, recorded_at...\nrecorded_at chuẩn hóa UTC\nside/delta_time/distance được phép null" },
+        { "id": "raw-2", "type": "edge", "sequence": 2, "parent": "raw-layer", "source": "raw-location", "target": "raw-kafka", "label": "Produce gps.raw.v2\nkey = driver_id\nvalue = CanonicalEvent JSON" },
+        { "id": "raw-note-partition", "type": "node", "role": "invariant", "parent": "raw-layer", "label": "Topic có 8 partition\ndriver_id làm key để giữ thứ tự của một tài xế trong cùng partition" },
+        { "id": "raw-3", "type": "edge", "sequence": 3, "parent": "raw-layer", "source": "raw-kafka", "target": "raw-location", "label": "Delivery callback cho từng record" },
+        { "id": "raw-4", "type": "edge", "sequence": 4, "parent": "raw-layer", "source": "raw-location", "target": "raw-gps", "label": "202: received/published/rejected/publish_failed" },
+        { "id": "raw-note-202", "type": "node", "role": "warning", "parent": "raw-layer", "label": "HTTP 202 không chứng minh map matching hoặc congestion đã hoàn tất. Khi tốc độ publish lớn hơn tốc độ matching, consumer lag của gps.raw.v2 tăng." }
+      ]
+    },
+
+    {
+      "id": "sequence-map-matching",
+      "name": "3. Kafka raw và GraphHopper matching",
+      "description": "Match worker là goroutine trong Location Service. Không có Match Service hoặc Match Job Queue riêng.",
+      "cells": [
+        { "id": "match-layer", "type": "layer" },
+        { "id": "match-title", "type": "node", "parent": "match-layer", "label": "SEQUENCE: GPS.RAW.V2 → TRACE → GRAPHHOPPER → GPS.MATCHED.V2" },
+        { "id": "match-kafka", "type": "node", "role": "runtime-component", "parent": "match-layer", "label": "Kafka" },
+        { "id": "match-location", "type": "node", "role": "runtime-component", "parent": "match-layer", "label": "Location Service" },
+        { "id": "match-gh", "type": "node", "role": "runtime-component", "parent": "match-layer", "label": "GraphHopper (2 replica)" },
+
+        { "id": "match-1", "type": "edge", "sequence": 1, "parent": "match-layer", "source": "match-location", "target": "match-kafka", "label": "Poll tối đa 100 raw records\n8 consumers cùng consumer group" },
+        { "id": "match-2", "type": "edge", "sequence": 2, "parent": "match-layer", "source": "match-kafka", "target": "match-location", "label": "CanonicalEvent records từ gps.raw.v2" },
+        { "id": "match-note-buffer", "type": "node", "role": "internal-processing", "parent": "match-layer", "label": "Buffer RAM theo driver_id\nBỏ point có recorded_at không tăng\nGap >20s: bỏ buffer cũ\nĐủ 8 point: tạo Trace\nGiữ 1 point overlap cho trace kế tiếp" },
+        { "id": "match-note-commit-risk", "type": "node", "role": "warning", "parent": "match-layer", "label": "Raw point chưa đủ tạo trace vẫn được commit sau poll và chỉ còn trong buffer RAM. Process restart có thể làm mất partial trace dù Kafka lag bằng 0." },
+        { "id": "match-3", "type": "edge", "sequence": 3, "parent": "match-layer", "source": "match-location", "target": "match-gh", "label": "POST /match\nGPX chứa lat/lon/recorded_at\nprofile=traffic, gps_accuracy=6" },
+        { "id": "match-note-routing", "type": "node", "role": "internal-processing", "parent": "match-layer", "label": "Các request được round-robin giữa 2 GraphHopper replica. Timeout 5s; lỗi network/425/429/5xx retry exponential 100ms→2s, hiện chưa giới hạn số lần." },
+        { "id": "match-4", "type": "edge", "sequence": 4, "parent": "match-layer", "source": "match-gh", "target": "match-location", "label": "matched_points[]\npoint_index, matched, traversal_key, eligible_for_traffic, max_speed_kmh" },
+        { "id": "match-note-correlate", "type": "node", "role": "internal-processing", "parent": "match-layer", "label": "Ghép response với Trace.Points[point_index]\nĐổi max_speed_kmh / 3.6 → max_speed_mps\nBỏ observation thuộc overlap đã xử lý\nCó stationary carry-forward trong bán kính 12m" },
+        { "id": "match-note-output", "type": "node", "role": "schema", "parent": "match-layer", "label": "MatchedObservation\ngraph_version, driver_id, point_index, recorded_at, speed_mps, status, vehicle_type, matched, traffic_eligible, traversal_key?, max_speed_mps?" },
+        { "id": "match-5", "type": "edge", "sequence": 5, "parent": "match-layer", "source": "match-location", "target": "match-kafka", "label": "ProduceSync gps.matched.v2\nkey ưu tiên graph_version:traversal_key; fallback driver_id" },
+        { "id": "match-6", "type": "edge", "sequence": 6, "parent": "match-layer", "source": "match-location", "target": "match-kafka", "label": "Commit raw batch sau khi mọi record xử lý thành công" },
+        { "id": "match-alt", "type": "node", "role": "failure-semantics", "parent": "match-layer", "label": "Nếu publish matched thất bại: không commit raw. Nếu worker trả lỗi: Location Service dừng để tránh tiếp tục với trạng thái không rõ." }
+      ]
+    },
+
+    {
+      "id": "sequence-congestion",
+      "name": "4. Congestion và Tile38",
+      "description": "Thuật toán code hiện tại dùng median point speed chia max speed của edge. Đây chưa phải TTI, chưa có confidence, UNKNOWN, free-flow học từ lịch sử hoặc minimum-driver policy.",
+      "cells": [
+        { "id": "cong-layer", "type": "layer" },
+        { "id": "cong-title", "type": "node", "parent": "cong-layer", "label": "SEQUENCE: GPS.MATCHED.V2 → CONGESTION WINDOW → TILE38" },
+        { "id": "cong-kafka", "type": "node", "role": "runtime-component", "parent": "cong-layer", "label": "Kafka" },
+        { "id": "cong-location", "type": "node", "role": "runtime-component", "parent": "cong-layer", "label": "Location Service" },
+        { "id": "cong-tile", "type": "node", "role": "runtime-component", "parent": "cong-layer", "label": "Tile38" },
+
+        { "id": "cong-1", "type": "edge", "sequence": 1, "parent": "cong-layer", "source": "cong-location", "target": "cong-kafka", "label": "Poll tối đa 1000 matched records\n4 consumers cùng consumer group" },
+        { "id": "cong-2", "type": "edge", "sequence": 2, "parent": "cong-layer", "source": "cong-kafka", "target": "cong-location", "label": "MatchedObservation records từ gps.matched.v2" },
+        { "id": "cong-note-filter", "type": "node", "role": "internal-processing", "parent": "cong-layer", "label": "Chỉ sử dụng observation khi\nmatched=true\ntraffic_eligible=true\nstatus=IN TRIP\ntraversal_key != null\nmax_speed_mps != null" },
+        { "id": "cong-note-bucket", "type": "node", "role": "internal-processing", "parent": "cong-layer", "label": "Bucket RAM theo\ngraph_version + traversal_key\nLưu mọi speed hợp lệ\nĐếm distinct driver_id\nWindow dựa trên processing time = 3 phút" },
+        { "id": "cong-note-calc", "type": "node", "role": "algorithm", "parent": "cong-layer", "label": "current_speed = median(speed_mps)\nreference_speed = max_speed_mps\nratio = min(current_speed/reference_speed, 1)\nscore = 1-ratio\nratio≥0.8 FREE\n0.5≤ratio<0.8 SLOW\nratio<0.5 CONGESTED" },
+        { "id": "cong-note-id", "type": "node", "role": "invariant", "parent": "cong-layer", "label": "Tile38 object ID\n<graph_version>_e<edge_id>_<f|r>\nedge_id=traversal_key/2\nchẵn=f, lẻ=r\nKhông trộn graph version" },
+        { "id": "cong-3", "type": "edge", "sequence": 3, "parent": "cong-layer", "source": "cong-location", "target": "cong-tile", "label": "FSET từng directed edge\ntraffic_status, current_speed, reference_speed, ratio, score, level, sample_count, driver_count, updated_at" },
+        { "id": "cong-note-collections", "type": "node", "role": "internal-processing", "parent": "cong-layer", "label": "Location Service thử các collection Hà Nội/HCM. ERR id not found ở một collection được bỏ qua để thử collection kế tiếp; lỗi khác làm flush thất bại." },
+        { "id": "cong-4", "type": "edge", "sequence": 4, "parent": "cong-layer", "source": "cong-location", "target": "cong-kafka", "label": "Commit toàn bộ matched records của window\nchỉ sau mọi FSET cần thiết thành công" },
+        { "id": "cong-note-reset", "type": "node", "role": "internal-processing", "parent": "cong-layer", "label": "Sau commit thành công: xóa bucket và pending records trong RAM, bắt đầu window mới." },
+        { "id": "cong-note-limit", "type": "node", "role": "warning", "parent": "cong-layer", "label": "Giới hạn hiện tại\nKhông minimum sample/driver\nKhông confidence/UNKNOWN\nKhông event-time watermark\nKhông TTL đưa traffic cũ về unknown\nKhông phải Travel Time Index" }
+      ]
+    },
+
+    {
+      "id": "sequence-backlog",
+      "name": "5. Backlog gps.raw.v2 và capacity",
+      "description": "Giải thích vì sao HTTP vẫn thành công trong khi map matching không theo kịp. Không thêm component mới.",
+      "cells": [
+        { "id": "lag-layer", "type": "layer" },
+        { "id": "lag-title", "type": "node", "parent": "lag-layer", "label": "SEQUENCE: INPUT VƯỢT MATCHING CAPACITY" },
+        { "id": "lag-gps", "type": "node", "role": "actor", "parent": "lag-layer", "label": "GPS Client / Benchmark" },
+        { "id": "lag-location", "type": "node", "role": "runtime-component", "parent": "lag-layer", "label": "Location Service" },
+        { "id": "lag-kafka", "type": "node", "role": "runtime-component", "parent": "lag-layer", "label": "Kafka" },
+        { "id": "lag-gh", "type": "node", "role": "runtime-component", "parent": "lag-layer", "label": "GraphHopper (2 replica)" },
+
+        { "id": "lag-1", "type": "edge", "sequence": 1, "parent": "lag-layer", "source": "lag-gps", "target": "lag-location", "label": "40.000 tài xế × 1 point/5s\n≈ 8.000 raw point/s" },
+        { "id": "lag-2", "type": "edge", "sequence": 2, "parent": "lag-layer", "source": "lag-location", "target": "lag-kafka", "label": "Produce gps.raw.v2 nhanh hơn tốc độ drain" },
+        { "id": "lag-3", "type": "edge", "sequence": 3, "parent": "lag-layer", "source": "lag-kafka", "target": "lag-location", "label": "Kafka ack" },
+        { "id": "lag-4", "type": "edge", "sequence": 4, "parent": "lag-layer", "source": "lag-location", "target": "lag-gps", "label": "HTTP 202 vẫn có thể thành công" },
+        { "id": "lag-5", "type": "edge", "sequence": 5, "parent": "lag-layer", "source": "lag-kafka", "target": "lag-location", "label": "8 partition phân phối cho tối đa 8 match consumers" },
+        { "id": "lag-6", "type": "edge", "sequence": 6, "parent": "lag-layer", "source": "lag-location", "target": "lag-gh", "label": "Trace 8/overlap 1\n≈ 8.000/7 = 1.143 trace/s cần xử lý ổn định" },
+        { "id": "lag-note", "type": "node", "role": "warning", "parent": "lag-layer", "label": "Nếu throughput thực tế thấp hơn tốc độ vào\nlog-end-offset tăng nhanh hơn committed-offset\n→ consumer lag gps.raw.v2 tăng\n→ Kafka hấp thụ backlog nhưng không tăng capacity GraphHopper" },
+        { "id": "lag-note-buffer", "type": "node", "role": "warning", "parent": "lag-layer", "label": "MaxBufferedRecords=50.000 chỉ giảm nghẽn producer/API. Nó không làm matching nhanh hơn và có thể khiến backlog phía Kafka lớn hơn trước khi client thấy backpressure." },
+        { "id": "lag-note-measure", "type": "node", "role": "verification", "parent": "lag-layer", "label": "Khi benchmark phải so sánh cùng lúc\nraw published/s\nraw consumed/s\nraw committed/s\nconsumer lag theo thời gian\nGraphHopper request latency/error\nLag phải về 0 sau khi ngừng gửi mới chứng minh drain hoàn tất." }
+      ]
+    },
+
+    {
+      "id": "sequence-customer-ui-planned",
+      "name": "6. Customer UI - frame dự kiến",
+      "description": "Chỉ là ranh giới tương lai. Không tuyên bố Traffic API hoặc Manager Service đang tồn tại.",
+      "status": "planned",
+      "cells": [
+        { "id": "ui-layer", "type": "layer" },
+        { "id": "ui-title", "type": "node", "parent": "ui-layer", "label": "SEQUENCE DỰ KIẾN: CUSTOMER UI ĐỌC TRAFFIC" },
+        { "id": "ui-customer", "type": "node", "role": "planned-actor", "parent": "ui-layer", "label": "Customer UI" },
+        { "id": "ui-location", "type": "node", "role": "runtime-component", "parent": "ui-layer", "label": "Location Service" },
+        { "id": "ui-tile", "type": "node", "role": "runtime-component", "parent": "ui-layer", "label": "Tile38" },
+
+        { "id": "ui-1", "type": "edge", "sequence": 1, "status": "planned", "parent": "ui-layer", "source": "ui-customer", "target": "ui-location", "label": "GET traffic theo bbox/viewport" },
+        { "id": "ui-2", "type": "edge", "sequence": 2, "status": "planned", "parent": "ui-layer", "source": "ui-location", "target": "ui-tile", "label": "Query directed-edge geometry và traffic fields" },
+        { "id": "ui-3", "type": "edge", "sequence": 3, "status": "planned", "parent": "ui-layer", "source": "ui-tile", "target": "ui-location", "label": "Edge objects trong khu vực" },
+        { "id": "ui-4", "type": "edge", "sequence": 4, "status": "planned", "parent": "ui-layer", "source": "ui-location", "target": "ui-customer", "label": "GeoJSON/traffic response đã lọc\nkhông trả driver_id hoặc dữ liệu GPS thô" },
+        { "id": "ui-note", "type": "node", "role": "warning", "parent": "ui-layer", "label": "Endpoint và schema response chưa có trong code hiện tại. Phải chốt hợp đồng riêng trước khi triển khai; UI không được kết nối trực tiếp Kafka hoặc Tile38." }
+      ]
+    }
+  ]
+}

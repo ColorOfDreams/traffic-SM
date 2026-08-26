@@ -1,0 +1,151 @@
+{
+  "annotations": { "list": [] },
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [
+    { "title": "Bản đồ", "type": "link", "url": "http://localhost:5173/", "targetBlank": true },
+    { "title": "Quản lý", "type": "link", "url": "http://localhost:5173/manager", "targetBlank": true },
+    { "title": "Kafka", "type": "link", "url": "http://localhost:8082", "targetBlank": true }
+  ],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "fixedColor": "#A8D5BA", "mode": "fixed" }, "decimals": 1, "thresholds": { "mode": "absolute", "steps": [{ "color": "#A8D5BA", "value": null }] }, "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "center", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "text": { "titleSize": 13, "valueSize": 36 }, "textMode": "value", "wideLayout": false },
+      "targets": [{ "expr": "sum(rate(traffic_api_gps_received_total[$__rate_interval]))", "legendFormat": "GPS/giây", "refId": "A" }],
+      "title": "GPS đầu vào",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "fixedColor": "#AFCBFF", "mode": "fixed" }, "decimals": 1, "thresholds": { "mode": "absolute", "steps": [{ "color": "#AFCBFF", "value": null }] }, "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "center", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "text": { "titleSize": 13, "valueSize": 36 }, "textMode": "value", "wideLayout": false },
+      "targets": [{ "expr": "sum(rate(traffic_match_observations_total[$__rate_interval]))", "legendFormat": "Điểm/giây", "refId": "A" }],
+      "title": "Kết quả matching",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "fixedColor": "#D5B8FF", "mode": "fixed" }, "decimals": 1, "thresholds": { "mode": "absolute", "steps": [{ "color": "#D5B8FF", "value": null }] }, "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "center", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "text": { "titleSize": 13, "valueSize": 36 }, "textMode": "value", "wideLayout": false },
+      "targets": [{ "expr": "sum(rate(traffic_congestion_consumed_total[$__rate_interval]))", "legendFormat": "Điểm/giây", "refId": "A" }],
+      "title": "Dữ liệu congestion",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "fixedColor": "#FFD6A5", "mode": "fixed" }, "decimals": 0, "thresholds": { "mode": "absolute", "steps": [{ "color": "#FFD6A5", "value": null }] }, "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "center", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "text": { "titleSize": 13, "valueSize": 36 }, "textMode": "value", "wideLayout": false },
+      "targets": [{ "expr": "traffic_congestion_tile38_updates_total", "legendFormat": "updates", "refId": "A" }],
+      "title": "Cập nhật bản đồ",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "sự kiện / giây", "axisPlacement": "auto", "drawStyle": "line", "fillOpacity": 18, "gradientMode": "opacity", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "lineInterpolation": "smooth", "lineWidth": 2, "pointSize": 4, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": true, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } }, "unit": "ops" }, "overrides": [{ "matcher": { "id": "byName", "options": "GPS đầu vào" }, "properties": [{ "id": "color", "value": { "fixedColor": "#6FC6B5", "mode": "fixed" } }] }, { "matcher": { "id": "byName", "options": "Raw đã đọc" }, "properties": [{ "id": "color", "value": { "fixedColor": "#8EB7F5", "mode": "fixed" } }] }, { "matcher": { "id": "byName", "options": "Matching đầu ra" }, "properties": [{ "id": "color", "value": { "fixedColor": "#B596E8", "mode": "fixed" } }] }, { "matcher": { "id": "byName", "options": "Congestion đã đọc" }, "properties": [{ "id": "color", "value": { "fixedColor": "#F4B77A", "mode": "fixed" } }] }] },
+      "gridPos": { "h": 9, "w": 16, "x": 0, "y": 5 },
+      "id": 5,
+      "options": { "legend": { "calcs": ["lastNotNull", "mean"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "expr": "sum(rate(traffic_api_gps_received_total[$__rate_interval]))", "legendFormat": "GPS đầu vào", "refId": "A" },
+        { "expr": "sum(rate(traffic_match_raw_consumed_total[$__rate_interval]))", "legendFormat": "Raw đã đọc", "refId": "B" },
+        { "expr": "sum(rate(traffic_match_observations_total[$__rate_interval]))", "legendFormat": "Matching đầu ra", "refId": "C" },
+        { "expr": "sum(rate(traffic_congestion_consumed_total[$__rate_interval]))", "legendFormat": "Congestion đã đọc", "refId": "D" }
+      ],
+      "title": "Thông lượng pipeline",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "#A8D5BA", "value": null }, { "color": "#FFE29A", "value": 100 }, { "color": "#FFADAD", "value": 1000 }] }, "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 9, "w": 8, "x": 16, "y": 5 },
+      "id": 6,
+      "options": { "displayMode": "gradient", "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": false }, "maxVizHeight": 300, "minVizHeight": 16, "minVizWidth": 8, "namePlacement": "auto", "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true, "sizing": "auto", "valueMode": "color" },
+      "targets": [
+        { "expr": "clamp_min(traffic_api_gps_published_total - traffic_match_raw_consumed_total, 0)", "legendFormat": "Tồn đọng raw", "refId": "A" },
+        { "expr": "clamp_min(traffic_match_observations_total - traffic_congestion_consumed_total, 0)", "legendFormat": "Tồn đọng matched", "refId": "B" },
+        { "expr": "traffic_match_buffered_points", "legendFormat": "GPS trong bộ đệm", "refId": "C" },
+        { "expr": "traffic_match_buffered_drivers", "legendFormat": "Tài xế trong bộ đệm", "refId": "D" }
+      ],
+      "title": "Hàng đợi và bộ đệm",
+      "type": "bargauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "milliseconds", "axisPlacement": "auto", "drawStyle": "line", "fillOpacity": 12, "gradientMode": "opacity", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "lineInterpolation": "smooth", "lineWidth": 2, "pointSize": 4, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": true, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } }, "unit": "ms" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "id": 7,
+      "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "expr": "traffic_api_latency_average_milliseconds", "legendFormat": "Nhận GPS", "refId": "A" },
+        { "expr": "traffic_match_latency_average_milliseconds", "legendFormat": "Map matching", "refId": "B" },
+        { "expr": "traffic_congestion_flush_latency_average_milliseconds", "legendFormat": "Chốt congestion", "refId": "C" },
+        { "expr": "traffic_congestion_tile38_latency_average_milliseconds", "legendFormat": "Ghi Tile38", "refId": "D" }
+      ],
+      "title": "Độ trễ xử lý",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "#A8D5BA", "value": null }, { "color": "#FFADAD", "value": 1 }] }, "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "id": 8,
+      "options": { "displayMode": "gradient", "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": false }, "maxVizHeight": 300, "minVizHeight": 16, "minVizWidth": 8, "namePlacement": "auto", "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true, "sizing": "auto", "valueMode": "color" },
+      "targets": [
+        { "expr": "increase(traffic_api_kafka_publish_failed_total[$__range])", "legendFormat": "Gửi raw", "refId": "A" },
+        { "expr": "increase(traffic_match_requests_failed_total[$__range])", "legendFormat": "GraphHopper", "refId": "B" },
+        { "expr": "increase(traffic_match_kafka_publish_failed_total[$__range])", "legendFormat": "Gửi matched", "refId": "C" },
+        { "expr": "increase(traffic_congestion_flush_failed_total[$__range])", "legendFormat": "Chốt congestion", "refId": "D" },
+        { "expr": "increase(traffic_congestion_tile38_failed_total[$__range])", "legendFormat": "Ghi Tile38", "refId": "E" }
+      ],
+      "title": "Lỗi trong khoảng thời gian",
+      "type": "bargauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "CPU", "axisPlacement": "auto", "drawStyle": "line", "fillOpacity": 14, "gradientMode": "opacity", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "lineInterpolation": "smooth", "lineWidth": 2, "pointSize": 4, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": true, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } }, "unit": "percent" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "id": 9,
+      "options": { "legend": { "calcs": ["lastNotNull", "mean"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "expr": "sum by (container_label_com_docker_compose_service) (rate(container_cpu_usage_seconds_total{container_label_com_docker_compose_project=\"traffic-system\",container_label_com_docker_compose_service=~\"location-service|simulator-service|graphhopper-.*\",cpu=\"total\"}[$__rate_interval])) * 100", "legendFormat": "{{container_label_com_docker_compose_service}}", "refId": "A" }
+      ],
+      "title": "CPU theo dịch vụ",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": { "mode": "palette-classic" }, "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "RAM", "axisPlacement": "auto", "drawStyle": "line", "fillOpacity": 14, "gradientMode": "opacity", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "lineInterpolation": "smooth", "lineWidth": 2, "pointSize": 4, "scaleDistribution": { "type": "linear" }, "showPoints": "never", "spanNulls": true, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } }, "unit": "bytes" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "id": 10,
+      "options": { "legend": { "calcs": ["lastNotNull", "mean"], "displayMode": "table", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        { "expr": "sum by (container_label_com_docker_compose_service) (container_memory_working_set_bytes{container_label_com_docker_compose_project=\"traffic-system\",container_label_com_docker_compose_service=~\"location-service|simulator-service|graphhopper-.*\"})", "legendFormat": "{{container_label_com_docker_compose_service}}", "refId": "A" }
+      ],
+      "title": "RAM theo dịch vụ",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "style": "light",
+  "tags": ["traffic", "demo", "pipeline"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Giám sát hệ thống",
+  "uid": "traffic-pipeline",
+  "version": 4,
+  "weekStart": ""
+}

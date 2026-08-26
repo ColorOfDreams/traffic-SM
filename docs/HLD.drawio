@@ -1,0 +1,74 @@
+<mxfile host="app.diagrams.net" modified="2026-08-15T00:00:00.000Z" agent="Codex" version="31.1.5">
+  <diagram name="HLD hiện tại" id="traffic-hld-current">
+    <mxGraphModel dx="1600" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <mxCell id="title" value="&lt;b&gt;Vinsmart Future Traffic System — High-Level Design hiện tại&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=25;fontColor=#0F172A;" vertex="1" parent="1">
+          <mxGeometry x="260" y="20" width="1080" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="Bốn thành phần runtime chính; matching và congestion là xử lý nội bộ của Location Service, không phải service riêng" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=13;fontColor=#475569;" vertex="1" parent="1">
+          <mxGeometry x="300" y="70" width="1000" height="30" as="geometry" />
+        </mxCell>
+
+        <mxCell id="external-frame" value="EXTERNAL CLIENTS" style="swimlane;html=1;rounded=1;horizontal=1;startSize=38;fontStyle=1;fontSize=14;align=left;spacingLeft=14;fillColor=#F8FAFC;swimlaneFillColor=#E0F2FE;strokeColor=#94A3B8;strokeWidth=1.5;fontColor=#0F172A;" vertex="1" parent="1">
+          <mxGeometry x="40" y="150" width="250" height="590" as="geometry" />
+        </mxCell>
+        <mxCell id="gps-client" value="&lt;b&gt;GPS Client / Simulator&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:12px;color:#475569&quot;&gt;POST CSV GPS&lt;br&gt;Realistic route hoặc replay GPS thật 1x&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;arcSize=14;strokeWidth=1.5;fillColor=#EFF6FF;strokeColor=#60A5FA;fontColor=#1E3A8A;fontSize=15;align=center;verticalAlign=middle;" vertex="1" parent="external-frame">
+          <mxGeometry x="25" y="85" width="200" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="customer-ui" value="&lt;b&gt;MapLibre UI / Dashboard&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:12px;color:#475569&quot;&gt;Chọn city + vehicle_type&lt;br&gt;Đọc traffic theo viewport&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;arcSize=14;strokeWidth=1.5;fillColor=#F0FDF4;strokeColor=#22C55E;fontColor=#14532D;fontSize=15;align=center;verticalAlign=middle;" vertex="1" parent="external-frame">
+          <mxGeometry x="25" y="390" width="200" height="105" as="geometry" />
+        </mxCell>
+
+        <mxCell id="runtime-frame" value="DOCKER COMPOSE RUNTIME" style="swimlane;html=1;rounded=1;horizontal=1;startSize=38;fontStyle=1;fontSize=14;align=left;spacingLeft=14;fillColor=#FFFFFF;swimlaneFillColor=#EDE9FE;strokeColor=#818CF8;strokeWidth=1.5;fontColor=#1E1B4B;" vertex="1" parent="1">
+          <mxGeometry x="340" y="150" width="1210" height="590" as="geometry" />
+        </mxCell>
+
+        <mxCell id="location-service" value="&lt;b&gt;Location Service&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:12px;color:#475569&quot;&gt;Go net/http&lt;br&gt;Nhận và chuẩn hóa CSV&lt;br&gt;Buffer trace theo driver_id&lt;br&gt;Điều phối map matching&lt;br&gt;Rolling congestion trong RAM&lt;br&gt;Fallback scheduler + Traffic API&lt;br&gt;GET /health · GET /metrics/performance&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;arcSize=14;strokeWidth=2;fillColor=#ECFEFF;strokeColor=#06B6D4;fontColor=#164E63;fontSize=17;align=center;verticalAlign=middle;" vertex="1" parent="runtime-frame">
+          <mxGeometry x="45" y="105" width="300" height="300" as="geometry" />
+        </mxCell>
+
+        <mxCell id="kafka" value="&lt;b&gt;Kafka&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:12px;color:#475569&quot;&gt;8 partitions / topic&lt;br&gt;&lt;b&gt;gps.raw.v2&lt;/b&gt;: CanonicalEvent&lt;br&gt;&lt;b&gt;gps.matched.v2&lt;/b&gt;: MatchedObservation&lt;br&gt;Tách ingestion khỏi xử lý bất đồng bộ&lt;/font&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;strokeWidth=2;fillColor=#FFF7ED;strokeColor=#F97316;fontColor=#7C2D12;fontSize=17;align=center;" vertex="1" parent="runtime-frame">
+          <mxGeometry x="440" y="115" width="280" height="235" as="geometry" />
+        </mxCell>
+
+        <mxCell id="graphhopper" value="&lt;b&gt;GraphHopper ×2&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:12px;color:#475569&quot;&gt;Cùng graph version&lt;br&gt;POST /match bằng GPX&lt;br&gt;Profile car / motorcycle&lt;br&gt;Trả matched_points và matched_transitions&lt;/font&gt;" style="rounded=1;whiteSpace=wrap;html=1;arcSize=14;strokeWidth=2;fillColor=#EEF2FF;strokeColor=#6366F1;fontColor=#312E81;fontSize=17;align=center;verticalAlign=middle;" vertex="1" parent="runtime-frame">
+          <mxGeometry x="825" y="70" width="330" height="190" as="geometry" />
+        </mxCell>
+
+        <mxCell id="tile38" value="&lt;b&gt;Tile38&lt;/b&gt;&lt;br&gt;&lt;font style=&quot;font-size:12px;color:#475569&quot;&gt;Directed graph-edge geometry&lt;br&gt;ID = graph_version + traversal_key&lt;br&gt;Snapshot car_* / bike_*&lt;br&gt;status, speed, ratio, score,&lt;br&gt;sufficiency, counts và fallback&lt;/font&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=15;strokeWidth=2;fillColor=#ECFDF5;strokeColor=#14B8A6;fontColor=#134E4A;fontSize=17;align=center;" vertex="1" parent="runtime-frame">
+          <mxGeometry x="825" y="330" width="330" height="205" as="geometry" />
+        </mxCell>
+
+        <mxCell id="flow-ingest" value="1. POST /locations&lt;br&gt;CSV GPS" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=2;strokeColor=#3B82F6;endArrow=block;endFill=1;fontSize=12;fontColor=#1E40AF;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="gps-client" target="location-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-raw" value="2. Produce/consume&lt;br&gt;gps.raw.v2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=2;strokeColor=#F97316;startArrow=classic;startFill=1;endArrow=block;endFill=1;fontSize=12;fontColor=#9A3412;labelBackgroundColor=#FFFFFF;" edge="1" parent="runtime-frame" source="location-service" target="kafka">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-match" value="3. GPX / matched response&lt;br&gt;round-robin 2 replica" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=2;strokeColor=#6366F1;startArrow=classic;startFill=1;endArrow=block;endFill=1;fontSize=12;fontColor=#3730A3;labelBackgroundColor=#FFFFFF;" edge="1" parent="runtime-frame" source="location-service" target="graphhopper">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points"><mxPoint x="760" y="90" /></Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="flow-matched" value="4. Produce/consume&lt;br&gt;gps.matched.v2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=2;strokeColor=#F97316;startArrow=classic;startFill=1;endArrow=block;endFill=1;fontSize=12;fontColor=#9A3412;labelBackgroundColor=#FFFFFF;" edge="1" parent="runtime-frame" source="location-service" target="kafka">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points"><mxPoint x="390" y="420" /><mxPoint x="580" y="420" /></Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="flow-tile" value="5. FSET mỗi 5 phút mặc định&lt;br&gt;car/bike độc lập, ≥5 driver/type" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=2;strokeColor=#14B8A6;endArrow=block;endFill=1;fontSize=12;fontColor=#115E59;labelBackgroundColor=#FFFFFF;" edge="1" parent="runtime-frame" source="location-service" target="tile38">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="flow-ui" value="POST /ui/traffic/query&lt;br&gt;city + vehicle_type + traversal keys" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeWidth=1.5;strokeColor=#22C55E;startArrow=classic;startFill=1;endArrow=block;endFill=1;fontSize=12;fontColor=#166534;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="customer-ui" target="location-service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="note" value="&lt;b&gt;Ghi chú:&lt;/b&gt; match worker, congestion worker, trace buffer và metrics là xử lý nội bộ của Location Service. Window/update mặc định 5 phút; có thể override bằng biến môi trường khi demo. Chi tiết thuật toán, lifecycle, fallback và target SegmentVisit nằm trong congestion_full.drawio." style="rounded=1;whiteSpace=wrap;html=1;arcSize=10;strokeWidth=1;fillColor=#FEFCE8;strokeColor=#EAB308;fontColor=#713F12;fontSize=12;align=left;verticalAlign=middle;spacing=10;" vertex="1" parent="1">
+          <mxGeometry x="340" y="770" width="1210" height="70" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
