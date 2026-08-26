@@ -13,6 +13,8 @@ param(
 
     [string]$RunId = "",
 
+    [string]$InputFile = "",
+
     [ValidateRange(1, 60)]
     [int]$ResourceIntervalSeconds = 5,
 
@@ -35,7 +37,13 @@ if ($RunId -notmatch '^[A-Za-z0-9._-]+$') {
 
 $allResultsPath = Join-Path $repositoryRoot "data\benchmark-results"
 $runPath = Join-Path $allResultsPath $RunId
-$gpsDataPath = Join-Path $repositoryRoot "data\gps-fake"
+if ([string]::IsNullOrWhiteSpace($InputFile)) {
+    $InputFile = Join-Path $repositoryRoot "data\gps-fake\fake_gps.csv"
+}
+$gpsInputPath = [System.IO.Path]::GetFullPath($InputFile)
+if (-not (Test-Path -LiteralPath $gpsInputPath -PathType Leaf)) {
+    throw "GPS input file does not exist: $gpsInputPath"
+}
 $collectorPath = Join-Path $PSScriptRoot "collect-cadvisor.ps1"
 $cadvisorOutput = Join-Path $runPath "cadvisor.jsonl"
 $cadvisorErrorOutput = Join-Path $runPath "cadvisor-errors.jsonl"
@@ -73,10 +81,11 @@ $manifest = [ordered]@{
     resource_interval_seconds = $ResourceIntervalSeconds
     post_run_wait_seconds      = $PostRunWaitSeconds
     benchmark_grace_seconds    = $BenchmarkGraceSeconds
+    gps_input                  = $gpsInputPath
     raw_topic                 = "gps.raw.v2"
     matched_topic             = "gps.matched.v2"
     graph_version             = "vietnam-20260730-motorcycle-v1"
-    congestion_window         = "3m"
+    congestion_window         = "5m"
 }
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $runPath "manifest.json")
 
@@ -116,8 +125,9 @@ try {
     $dockerArguments = @(
         "run", "--rm",
         "--network", "traffic-system_traffic-network",
-        "-v", "${gpsDataPath}:/data:ro",
+        "-v", "${gpsInputPath}:/data/input.csv:ro",
         "-v", "${allResultsPath}:/results",
+        "-e", "GPS_INPUT=/data/input.csv",
         "-e", "MAX_DRIVERS=$Drivers",
         "-e", "EVENTS_PER_DRIVER=$EventsPerDriver",
         "-e", "RATE=$Rate",
