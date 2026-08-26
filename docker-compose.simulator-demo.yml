@@ -1,0 +1,4 @@
+services:
+  location-service:
+    environment:
+      KAFKA_MATCHER_GROUP: location-map-matching-simulator-demo-v2

@@ -309,7 +309,7 @@ func (r commandRunner) Run(ctx context.Context, runID string, input runInput, ph
 		"--interval", interval.String(),
 		"--scenario", input.Scenario,
 		"--seed", strconv.FormatInt(input.Seed, 10),
-		"--ticks", "0",
+		"--ticks", strconv.FormatInt(int64(input.RequestsPerMinute)*int64(input.DurationSeconds)/60, 10),
 	)
 	attack := exec.CommandContext(ctx, "vegeta", "attack",
 		"-format=json",

@@ -1,0 +1,9 @@
+services:
+  sumo:
+    image: ghcr.io/eclipse-sumo/sumo:v1_27_1
+    profiles: ["sumo"]
+    working_dir: /data
+    volumes:
+      - ./data/sumo:/data
+    entrypoint: ["sumo"]
+    command: ["--version"]

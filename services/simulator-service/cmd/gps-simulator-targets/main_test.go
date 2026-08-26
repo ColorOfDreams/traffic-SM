@@ -14,7 +14,7 @@ import (
 	"github.com/ColorOfDreams/traffic-system/services/simulator-service/internal/simulation"
 )
 
-func TestWriteTargetsProducesOneCSVRowPerDriver(t *testing.T) {
+func TestWriteTargetsClosesEveryDriverInFinalBatch(t *testing.T) {
 	engine, err := simulation.NewEngine(simulation.Config{
 		RunID: "target", DriverCount: 4, BikePercent: 50, TickInterval: 5 * time.Second,
 		Seed: 42, Scenario: simulation.ScenarioNormal,
@@ -46,13 +46,13 @@ func TestWriteTargetsProducesOneCSVRowPerDriver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if encoded.Method != "POST" || encoded.URL != cfg.targetURL || len(records) != 5 {
+	if encoded.Method != "POST" || encoded.URL != cfg.targetURL || len(records) != 9 {
 		t.Fatalf("target=%+v rows=%d", encoded, len(records))
 	}
 	vehicleTypes := map[string]int{}
-	for _, record := range records[1:] {
+	for _, record := range records[1:5] {
 		vehicleTypes[record[12]]++
-		if !strings.HasPrefix(record[0], "sim-target-") || record[13] != "8/12/2026 08:02" || record[14] != "1786496523400" {
+		if !strings.HasPrefix(record[0], "sim-target-") || record[11] != "IN TRIP" || record[13] != "8/12/2026 08:02" || record[14] != "1786496523400" {
 			t.Fatalf("unexpected record: %#v", record)
 		}
 		for _, field := range []int{5, 6, 8, 18} {
@@ -64,6 +64,52 @@ func TestWriteTargetsProducesOneCSVRowPerDriver(t *testing.T) {
 	}
 	if vehicleTypes["car"] != 2 || vehicleTypes["bike"] != 2 {
 		t.Fatalf("vehicle mix=%v", vehicleTypes)
+	}
+	for index, record := range records[5:] {
+		if record[0] != records[index+1][0] || record[11] != "ONLINE" || record[7] != "0.0000" || record[14] != "1786496523401" {
+			t.Fatalf("unexpected trip closure: %#v", record)
+		}
+	}
+}
+
+func TestWriteTargetsOnlyClosesTripsInLastBatch(t *testing.T) {
+	engine, err := simulation.NewEngine(simulation.Config{
+		RunID: "target", DriverCount: 2, BikePercent: 50, TickInterval: 5 * time.Second,
+		Seed: 42, Scenario: simulation.ScenarioNormal,
+	}, targetTestPool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := writeTargets(&output, engine, config{targetURL: "http://location/locations", tickInterval: 5 * time.Second, ticks: 2}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("targets=%d, want 2", len(lines))
+	}
+	for index, line := range lines {
+		var encoded struct {
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal(line, &encoded); err != nil {
+			t.Fatal(err)
+		}
+		body, err := base64.StdEncoding.DecodeString(encoded.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := csv.NewReader(bytes.NewReader(body)).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRows := 3
+		if index == 1 {
+			wantRows = 5
+		}
+		if len(records) != wantRows {
+			t.Fatalf("batch %d rows=%d, want %d", index, len(records), wantRows)
+		}
 	}
 }
 

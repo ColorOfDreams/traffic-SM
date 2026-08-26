@@ -145,7 +145,7 @@ func writeTargets(output io.Writer, engine *simulation.Engine, cfg config, start
 	for tick := 0; cfg.ticks == 0 || tick < cfg.ticks; tick++ {
 		recordedAt := startedAt.Add(time.Duration(tick) * cfg.tickInterval)
 		observations := engine.Advance(recordedAt)
-		body, err := encodeCSV(observations, cfg.tickInterval)
+		body, err := encodeCSV(observations, cfg.tickInterval, cfg.ticks > 0 && tick == cfg.ticks-1)
 		if err != nil {
 			return err
 		}
@@ -160,39 +160,22 @@ func writeTargets(output io.Writer, engine *simulation.Engine, cfg config, start
 
 const httpMethodPost = "POST"
 
-func encodeCSV(observations []simulation.Observation, interval time.Duration) ([]byte, error) {
+func encodeCSV(observations []simulation.Observation, interval time.Duration, closeTrips bool) ([]byte, error) {
 	var body bytes.Buffer
 	writer := csv.NewWriter(&body)
 	if err := writer.Write(csvHeader); err != nil {
 		return nil, err
 	}
-	vietnamTime := time.FixedZone("Asia/Ho_Chi_Minh", 7*60*60)
-	intervalSeconds := interval.Seconds()
 	for _, observation := range observations {
-		recordedAt := observation.RecordedAt.In(vietnamTime)
-		seconds := float64(recordedAt.Second()) + float64(recordedAt.Nanosecond())/float64(time.Second)
-		record := []string{
-			observation.DriverID,
-			fmt.Sprintf("%02d:%06.3f", recordedAt.Minute(), seconds),
-			strconv.FormatFloat(observation.Latitude, 'f', 7, 64),
-			strconv.FormatFloat(observation.Longitude, 'f', 7, 64),
-			strconv.FormatFloat(observation.BearingDegrees, 'f', 3, 64),
-			strconv.FormatFloat(observation.BearingAccuracy, 'f', 3, 64),
-			strconv.FormatFloat(observation.HorizontalAccuracy, 'f', 3, 64),
-			strconv.FormatFloat(observation.SpeedMPS, 'f', 4, 64),
-			strconv.FormatFloat(observation.SpeedAccuracyMPS, 'f', 3, 64),
-			strconv.FormatFloat(intervalSeconds, 'f', 3, 64),
-			"3",
-			"IN TRIP",
-			observation.VehicleType,
-			recordedAt.Format(csvTimeLayout),
-			strconv.FormatInt(observation.RecordedAt.UnixMilli(), 10),
-			"10", "",
-			strconv.FormatFloat(intervalSeconds, 'f', 3, 64),
-			strconv.FormatFloat(observation.DistanceM, 'f', 3, 64),
-		}
-		if err := writer.Write(record); err != nil {
+		if err := writeCSVObservation(writer, observation, observation.RecordedAt, "IN TRIP", observation.SpeedMPS, interval.Seconds(), observation.DistanceM); err != nil {
 			return nil, err
+		}
+	}
+	if closeTrips {
+		for _, observation := range observations {
+			if err := writeCSVObservation(writer, observation, observation.RecordedAt.Add(time.Millisecond), "ONLINE", 0, 0.001, 0); err != nil {
+				return nil, err
+			}
 		}
 	}
 	writer.Flush()
@@ -200,4 +183,37 @@ func encodeCSV(observations []simulation.Observation, interval time.Duration) ([
 		return nil, err
 	}
 	return body.Bytes(), nil
+}
+
+func writeCSVObservation(
+	writer *csv.Writer,
+	observation simulation.Observation,
+	recordedAt time.Time,
+	status string,
+	speedMPS float64,
+	deltaSeconds float64,
+	distanceM float64,
+) error {
+	local := recordedAt.In(time.FixedZone("Asia/Ho_Chi_Minh", 7*60*60))
+	seconds := float64(local.Second()) + float64(local.Nanosecond())/float64(time.Second)
+	return writer.Write([]string{
+		observation.DriverID,
+		fmt.Sprintf("%02d:%06.3f", local.Minute(), seconds),
+		strconv.FormatFloat(observation.Latitude, 'f', 7, 64),
+		strconv.FormatFloat(observation.Longitude, 'f', 7, 64),
+		strconv.FormatFloat(observation.BearingDegrees, 'f', 3, 64),
+		strconv.FormatFloat(observation.BearingAccuracy, 'f', 3, 64),
+		strconv.FormatFloat(observation.HorizontalAccuracy, 'f', 3, 64),
+		strconv.FormatFloat(speedMPS, 'f', 4, 64),
+		strconv.FormatFloat(observation.SpeedAccuracyMPS, 'f', 3, 64),
+		strconv.FormatFloat(deltaSeconds, 'f', 3, 64),
+		"3",
+		status,
+		observation.VehicleType,
+		local.Format(csvTimeLayout),
+		strconv.FormatInt(recordedAt.UnixMilli(), 10),
+		"10", "",
+		strconv.FormatFloat(deltaSeconds, 'f', 3, 64),
+		strconv.FormatFloat(distanceM, 'f', 3, 64),
+	})
 }
