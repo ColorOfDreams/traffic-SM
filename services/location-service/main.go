@@ -52,6 +52,7 @@ type serviceConfig struct {
 	minimumSamples      int
 	minimumDrivers      int
 	fakeGPSPath         string
+	kafka               kafkaConfig
 }
 
 type vehicleMatcher struct {
@@ -169,18 +170,27 @@ func run() error {
 		config.tile38Address,
 		config.edgeCollections,
 	)
-	server := &http.Server{
-		Addr:              ":" + config.port,
-		Handler:           newHandler(edgeReader, locationHandler, demoCalculator),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
 		syscall.SIGTERM,
 	)
 	defer stop()
+
+	handler := newHandler(edgeReader, locationHandler, demoCalculator)
+	if config.kafka.enabled() {
+		runtime, err := startStreaming(ctx, config, matcherRouter)
+		if err != nil {
+			return fmt.Errorf("start Kafka pipeline: %w", err)
+		}
+		defer runtime.wait()
+		handler = withKafkaRoutes(handler, runtime)
+	}
+	server := &http.Server{
+		Addr:              ":" + config.port,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -318,6 +328,16 @@ func newHandler(
 	return mux
 }
 
+// withKafkaRoutes thêm các route phụ thuộc Kafka vào handler gốc:
+// POST /v1/ingest (ghi vào gps.raw) và GET /v1/traffic/states.
+func withKafkaRoutes(base http.Handler, runtime *streamingRuntime) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/ingest", runtime.ingest)
+	mux.Handle("GET /v1/traffic/states", runtime.states)
+	mux.Handle("/", base)
+	return mux
+}
+
 func parseBounds(value string) (mapview.Bounds, error) {
 	parts := strings.Split(value, ",")
 	if len(parts) != 4 {
@@ -435,6 +455,10 @@ func loadConfig() (serviceConfig, error) {
 	}
 	if err := config.traceConfig.Validate(); err != nil {
 		return serviceConfig{}, fmt.Errorf("invalid trace config: %w", err)
+	}
+	config.kafka, err = loadKafkaConfig()
+	if err != nil {
+		return serviceConfig{}, err
 	}
 	return config, nil
 }

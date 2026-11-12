@@ -47,13 +47,218 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.raw --partitions 8 --replication-factor 1 &&
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.traces --partitions 8 --replication-factor 1 &&
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.matched --partitions 8 --replication-factor 1 &&
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.dead-letter --partitions 8 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic gps.dead-letter --partitions 8 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic traffic.congestion --partitions 8 --replication-factor 1
     depends_on:
       kafka:
         condition: service_healthy
     networks:
       - traffic-network
     restart: "no"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    ports:
+      - "8081:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "traffic"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:29092"
+      DYNAMIC_CONFIG_ENABLED: "false"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  # Phát lại CSV vào Kafka: docker compose --profile replay run --rm gps-replayer --speed 1
+  gps-replayer:
+    build:
+      context: .
+      dockerfile: tools/gps-replayer/Dockerfile
+    image: traffic-gps-replayer:dev
+    profiles:
+      - replay
+    command: ["-input", "/data/fake_gps.csv", "-brokers", "kafka:29092"]
+    volumes:
+      - ./data/gps-fake:/data:ro
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - traffic-network
+
+  # Server mô phỏng tài xế (điều khiển qua API :8090):
+  #   docker compose --profile sim up -d gps-simulator
+  gps-simulator:
+    build:
+      context: .
+      dockerfile: tools/gps-simulator/Dockerfile
+    image: traffic-gps-simulator:dev
+    profiles:
+      - sim
+    ports:
+      - "8090:8090"
+    environment:
+      SIM_PORT: "8090"
+      SIM_DRIVERS: "50"
+      GRAPHHOPPER_URL: "http://graphhopper:8989"
+      INGEST_URL: "http://location-service:8080/v1/ingest"
+    depends_on:
+      location-service:
+        condition: service_healthy
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  # ---- Analytics (profile "analytics"): ClickHouse + Spark standalone cluster + job streaming ----
+  # docker compose --profile analytics up -d
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    profiles:
+      - analytics
+    ports:
+      - "8123:8123"
+    environment:
+      CLICKHOUSE_USER: traffic
+      CLICKHOUSE_PASSWORD: traffic
+      CLICKHOUSE_DB: traffic
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles:
+      - analytics
+    ports:
+      - "3000:3000"
+    environment:
+      GF_INSTALL_PLUGINS: "grafana-clickhouse-datasource"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/traffic.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  spark-master:
+    image: apache/spark:3.5.3-python3
+    profiles:
+      - analytics
+      - batch
+    user: "0"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    environment:
+      SPARK_MASTER_HOST: spark-master
+    ports:
+      - "8082:8080"
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  spark-worker:
+    image: apache/spark:3.5.3-python3
+    profiles:
+      - analytics
+      - batch
+    user: "0"
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: "2"
+      SPARK_WORKER_MEMORY: "2g"
+    volumes:
+      - lake:/lake
+    deploy:
+      replicas: 2
+    depends_on:
+      - spark-master
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  spark-stream:
+    image: apache/spark:3.5.3-python3
+    profiles:
+      - analytics
+    user: "0"
+    hostname: spark-stream
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master=spark://spark-master:7077
+      - --packages=org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      - --conf=spark.jars.ivy=/tmp/ivy
+      - --conf=spark.driver.host=spark-stream
+      - --conf=spark.driver.memory=768m
+      - --conf=spark.executor.memory=1g
+      - --total-executor-cores=2
+      - /opt/jobs/congestion_stream.py
+    environment:
+      KAFKA_BROKERS: "kafka:29092"
+      CLICKHOUSE_URL: "http://clickhouse:8123"
+      STARTING_OFFSETS: "latest"
+    ports:
+      - "4040:4040"
+    volumes:
+      - ./spark/jobs:/opt/jobs:ro
+      - lake:/lake
+      - spark-ivy:/tmp/ivy
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+    networks:
+      - traffic-network
+    restart: unless-stopped
+
+  # Job batch tính tốc độ chuẩn: docker compose --profile batch --profile analytics run --rm spark-baseline
+  spark-baseline:
+    image: apache/spark:3.5.3-python3
+    profiles:
+      - batch
+    user: "0"
+    hostname: spark-baseline
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master=spark://spark-master:7077
+      - --conf=spark.jars.ivy=/tmp/ivy
+      - --conf=spark.driver.host=spark-baseline
+      - --conf=spark.driver.memory=768m
+      - --conf=spark.executor.memory=768m
+      - --total-executor-cores=2
+      - /opt/jobs/baseline_batch.py
+    environment:
+      CLICKHOUSE_URL: "http://clickhouse:8123"
+    volumes:
+      - ./spark/jobs:/opt/jobs:ro
+      - lake:/lake
+    networks:
+      - traffic-network
 
   tile38:
     build:
@@ -133,6 +338,8 @@ services:
         condition: service_healthy
       graphhopper:
         condition: service_healthy
+    volumes:
+      - ./data/gps-fake:/data/gps-fake:ro
     cap_drop:
       - ALL
     security_opt:
@@ -147,6 +354,10 @@ networks:
     driver: bridge
 
 volumes:
+  clickhouse-data:
+  grafana-data:
+  lake:
+  spark-ivy:
   tile38-data:
   kafka-data:
   graphhopper-cache:

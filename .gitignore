@@ -13,3 +13,8 @@
 .idea/
 .DS_Store
 Thumbs.db
+
+# Word lock files and generated report assets
+~$*
+docs/_build/fig/
+docs/_build/*.csv

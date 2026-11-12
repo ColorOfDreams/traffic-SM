@@ -46,9 +46,10 @@ func (c BufferConfig) Validate() error {
 }
 
 type Buffer struct {
-	mu             sync.Mutex
-	config         BufferConfig
-	pointsByDriver map[string][]gps.CanonicalEvent
+	mu              sync.Mutex
+	config          BufferConfig
+	pointsByDriver  map[string][]gps.CanonicalEvent
+	carriedByDriver map[string]int // số điểm overlap đầu buffer đã thuộc trace trước
 }
 
 func DefaultBufferConfig() BufferConfig {
@@ -66,8 +67,9 @@ func NewBuffer(config BufferConfig) (*Buffer, error) {
 	}
 
 	return &Buffer{
-		config:         config,
-		pointsByDriver: make(map[string][]gps.CanonicalEvent),
+		config:          config,
+		pointsByDriver:  make(map[string][]gps.CanonicalEvent),
+		carriedByDriver: make(map[string]int),
 	}, nil
 }
 
@@ -105,6 +107,7 @@ func (b *Buffer) Add(event gps.CanonicalEvent) (*Trace, error) {
 	copy(overlap, points[overlapStart:])
 
 	b.pointsByDriver[event.DriverID] = overlap
+	b.carriedByDriver[event.DriverID] = len(overlap)
 
 	return &trace, nil
 }
@@ -135,5 +138,7 @@ func (b *Buffer) buildTrace(driverID string, points []gps.CanonicalEvent) Trace 
 		Points:    tracePoints,
 		StartedAt: tracePoints[0].RecordedAt,
 		EndedAt:   tracePoints[len(tracePoints)-1].RecordedAt,
+
+		CarriedPoints: b.carriedByDriver[driverID],
 	}
 }

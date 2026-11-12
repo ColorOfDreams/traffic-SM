@@ -20,19 +20,19 @@ const (
 )
 
 type CongestionState struct {
-	GraphVersion        string
-	TraversalKey        int64
-	VehicleType         string
-	WindowStart         time.Time
-	CurrentSpeedMPS     float64
-	ReferenceSpeedMPS   float64
-	SpeedRatio          float64
-	CongestionScore     float64
-	SampleCount         int
-	DistinctDriverCount int
-	Confidence          float64
-	Level               CongestionLevel
-	UpdatedAt           time.Time
+	GraphVersion        string          `json:"graph_version"`
+	TraversalKey        int64           `json:"traversal_key"`
+	VehicleType         string          `json:"vehicle_type"`
+	WindowStart         time.Time       `json:"window_start"`
+	CurrentSpeedMPS     float64         `json:"current_speed_mps"`
+	ReferenceSpeedMPS   float64         `json:"reference_speed_mps"`
+	SpeedRatio          float64         `json:"speed_ratio"`
+	CongestionScore     float64         `json:"congestion_score"`
+	SampleCount         int             `json:"sample_count"`
+	DistinctDriverCount int             `json:"distinct_driver_count"`
+	Confidence          float64         `json:"confidence"`
+	Level               CongestionLevel `json:"level"`
+	UpdatedAt           time.Time       `json:"updated_at"`
 }
 
 type CalculatorConfig struct {

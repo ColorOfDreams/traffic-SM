@@ -75,6 +75,8 @@ func (pipeline *Pipeline) Process(
 		if err != nil {
 			return Result{}, fmt.Errorf("match trace: %w", err)
 		}
+		// Điểm overlap đã được tính ở trace trước nên bỏ đi.
+		observations = matching.FreshObservations(*emittedTrace, observations)
 		// Kiểm tra, cập nhật driver stage và gom obervation vào aggregator, nếu có thì trả về congestion state
 		for index, observation := range observations {
 			if err := pipeline.processor.Add(observation, now); err != nil {

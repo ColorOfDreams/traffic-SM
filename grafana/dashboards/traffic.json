@@ -1,0 +1,156 @@
+{
+  "uid": "traffic-overview",
+  "title": "Traffic - tổng quan tắc nghẽn",
+  "tags": ["traffic"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Đoạn đường đang CONGESTED (1 phút qua)",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "orange", "value": 20 },
+            { "color": "red", "value": 60 }
+          ] }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT uniqExact(graph_version, traversal_key, vehicle_type) AS congested_segments FROM traffic.congestion_states FINAL WHERE level = 'CONGESTED' AND window_start > now() - INTERVAL 1 MINUTE"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Độ trễ pipeline (giây)",
+      "description": "Chênh lệch giữa giờ hiện tại và cửa sổ mới nhất đã tính xong.",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null },
+            { "color": "orange", "value": 30 },
+            { "color": "red", "value": 90 }
+          ] }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT dateDiff('second', max(window_start), now()) AS lag_s FROM traffic.congestion_states"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Mẫu GPS đã xử lý (5 phút)",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT sum(sample_count) AS samples FROM (SELECT sample_count FROM traffic.congestion_states FINAL WHERE window_start > now() - INTERVAL 5 MINUTE)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Nguồn tốc độ chuẩn đang dùng batch baseline (%)",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "fieldConfig": { "defaults": { "unit": "percent", "decimals": 1 }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT 100 * countIf(reference_source = 'batch_baseline') / greatest(count(), 1) AS pct FROM traffic.congestion_states FINAL WHERE window_start > now() - INTERVAL 5 MINUTE"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Số đoạn đường theo mức tắc nghẽn",
+      "gridPos": { "h": 9, "w": 16, "x": 0, "y": 5 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "fieldConfig": {
+        "defaults": { "custom": { "fillOpacity": 25, "stacking": { "mode": "normal" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "CONGESTED" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] },
+          { "matcher": { "id": "byName", "options": "SLOW" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byName", "options": "FREE" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "UNKNOWN" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "gray" } }] }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "timeseries",
+          "format": 0,
+          "rawSql": "SELECT toStartOfInterval(window_start, INTERVAL 10 SECOND) AS time, level, uniqExact(graph_version, traversal_key, vehicle_type) AS segments FROM traffic.congestion_states FINAL WHERE $__timeFilter(window_start) GROUP BY time, level ORDER BY time"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Top 15 đoạn đường tắc nhất (2 phút qua)",
+      "gridPos": { "h": 9, "w": 8, "x": 16, "y": 5 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT traversal_key, vehicle_type, round(avg(congestion_score), 2) AS score, round(avg(median_speed_mps) * 3.6, 1) AS kmh, round(avg(reference_speed_mps) * 3.6, 1) AS ref_kmh, sum(sample_count) AS samples FROM traffic.congestion_states FINAL WHERE window_start > now() - INTERVAL 2 MINUTE AND level != 'UNKNOWN' GROUP BY traversal_key, vehicle_type HAVING samples >= 3 ORDER BY score DESC LIMIT 15"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Thông lượng: mẫu GPS xử lý mỗi 10 giây",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 14 },
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-traffic" },
+          "queryType": "timeseries",
+          "format": 0,
+          "rawSql": "SELECT window_start AS time, sum(sample_count) AS samples FROM traffic.congestion_states FINAL WHERE $__timeFilter(window_start) GROUP BY time ORDER BY time"
+        }
+      ]
+    }
+  ]
+}
